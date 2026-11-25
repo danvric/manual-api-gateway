@@ -44,6 +44,7 @@
 | `POST /v1/chat/completions` (stream) | SSE 流式返回，等待输入期间发 `: keepalive` 心跳防断连 |
 | `POST /v1/embeddings` | 基于 SHA-256 的确定性伪向量，维度可配（默认 1536），L2 归一化 |
 | `GET /v1/models` | 模型列表，避免客户端启动时因拉不到模型而报错 |
+| **文件模式（默认）** | 请求写成 `exchange/requests/NNNN-request.md`，你把回答粘进 `replies/NNNN-reply.md` 保存，网关自动取走 |
 | **tool_calls** | 人工写一行 `TOOLCALL: {...}` 即可返回工具调用，Agent 框架的工具循环能真正跑起来 |
 | 多行人工回复 | 单独一行 `.` 提交，适合贴长篇 Markdown |
 | 请求串行化 | 线程锁保证同一时刻只有一人在终端输入，排队数会打印出来 |
@@ -98,12 +99,40 @@ python server.py
   Embedding: manual-embedding  (dim=1536)
 ```
 
+## 文件模式工作流（默认，推荐配合网页 AI）
+
+`MAG_REPLY_MODE=file` 是默认值。运行时目录：
+
+```
+exchange/
+├── requests/0007-request.md    ← 网关写，整份丢给网页 AI
+├── replies/0007-reply.md       ← 你写，保存即提交
+└── processed/0007-reply.md     ← 网关取走后存档
+```
+
+流程只有四步：
+
+1. dsh 发请求 → 终端打印，同时生成 `exchange/requests/0007-request.md`。这份文件就是一份可直接投喂 AI 的对话记录，含 system prompt、多轮上下文、tools 清单和任务说明。
+2. 把这个 `.md` 整份丢给网页 AI（上传文件，或全选复制粘贴都行）。
+3. AI 回答后，复制答案，粘进 `exchange/replies/0007-reply.md`（模板已预建，里面的说明注释会被自动忽略），**保存文件**。
+4. 网关 0.4 秒内发现文件有内容 → 取走 → 移入 `processed/` → 按 OpenAI 格式回给 dsh。
+
+要点：
+
+- **文件名必须配对**：`0007-request.md` ↔ `0007-reply.md`，号码终端和请求文件标题里都有。
+- 只写一行 `.` = 空回复；留空不算提交，网关会继续等。
+- **多个请求可以同时挂起**，谁先保存谁先返回（文件模式不再有终端锁，是真正并行）。
+- 记事本 / VS Code / Typora 都行；UTF-8 或 GBK 都能识别（自动探测 BOM）。
+- AI 的回复里带 `TOOLCALL: {"name":...}` 行，网关会解析成 `tool_calls` 返回给 Agent 框架。
+
+想切回终端输入：`.env` 里设 `MAG_REPLY_MODE=terminal`。
+
 ## 端到端使用：五步
 
 1. **起服务**（终端 A）：`python server.py`。终端 A 从此只看请求和敲回复，不用再干别的。
 2. **配客户端**：把它的 base url 改成 `http://127.0.0.1:8000/v1`，API Key 随便填（`sk-manual`），模型填 `manual-gpt-4o`，**请求超时 ≥ 3600s**。
-3. **客户端发消息**：终端 A 里会完整打印 system prompt、多轮上下文、tools、多模态片段。
-4. **你写回复**（终端 A）：多行随你写，最后单独一行输入 `.` 回车提交。
+3. **客户端发消息**：终端 A 里会完整打印 system prompt、多轮上下文、tools、多模态片段；文件模式下同时生成 `exchange/requests/NNNN-request.md`。
+4. **你写回复**：文件模式——把 AI 的回答粘进 `exchange/replies/NNNN-reply.md` 保存；终端模式——直接在终端写，最后一行 `.` 回车。
 5. **客户端收到答案**。全过程同时写入 `logs/requests.jsonl`，随时可复盘。
 
 先用模拟客户端自测一遍（终端 B）：
@@ -200,6 +229,8 @@ TOOLCALL: {"name":"read_file","arguments":{"path":"README.md"}}
 | `MAG_MODEL` | `manual-gpt-4o` | 默认模型名 |
 | `MAG_MODELS` | 内置 4 个 | `/v1/models` 返回的清单，逗号分隔 |
 | `MAG_EMBED_DIM` | `1536` | 向量维度，必须和客户端知识库一致 |
+| `MAG_REPLY_MODE` | `file` | `file` 文件交换 / `terminal` 终端输入 |
+| `MAG_EXCHANGE_DIR` | `./exchange` | 文件模式的收发目录 |
 | `MAG_LOG_DIR` | `./logs` | JSONL 日志目录 |
 | `MAG_REPLY_END` | `.` | 多行输入结束标记 |
 | `MAG_HEARTBEAT` | `15` | SSE 心跳间隔（秒） |
@@ -291,6 +322,8 @@ manual-api-gateway/
 │   └── test_server.py             # 29 个用例
 ├── README.md / README.en.md
 ├── TROUBLESHOOTING.md
+├── run.bat                        # Windows 一键启动
+├── exchange/                      # 文件模式收发目录（运行时生成，已 .gitignore）
 └── logs/                          # 运行时生成，已 .gitignore
 ```
 

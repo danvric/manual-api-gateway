@@ -10,6 +10,8 @@ os.environ["MAG_STREAM_CHUNK"] = "8"
 os.environ["MAG_HEARTBEAT"] = "0.05"
 os.environ["MAG_REPLY_END"] = "."
 os.environ["MAG_EMBED_DIM"] = "1536"
+# 测试里默认走终端模式（文件轮询会挂住用例）
+os.environ["MAG_REPLY_MODE"] = "terminal"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)

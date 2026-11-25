@@ -351,3 +351,111 @@ def test_wrong_method_is_405(client):
     resp = client.get("/v1/chat/completions")
     assert resp.status_code == 405
     assert resp.get_json()["error"]["code"] == "http_error"
+
+
+
+# ---------------------------------------------------------------------------
+# 文件交换模式
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def file_env(tmp_path, monkeypatch):
+    exchange = tmp_path / "exchange"
+    monkeypatch.setattr(server, "EXCHANGE_DIR", str(exchange))
+    monkeypatch.setattr(server, "REQUEST_DIR", str(exchange / "requests"))
+    monkeypatch.setattr(server, "REPLY_DIR", str(exchange / "replies"))
+    monkeypatch.setattr(server, "PROCESSED_DIR", str(exchange / "processed"))
+    monkeypatch.setattr(server, "REPLY_MODE", "file")
+    monkeypatch.setattr(server, "AUTO_REPLY", None)
+    return exchange
+
+
+def _wait_for(cond, timeout=5.0):
+    import time
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_file_mode_returns_pasted_reply(file_env):
+    import threading, time
+    box = {}
+    t = threading.Thread(target=lambda: box.setdefault("r", server.wait_for_file_reply(1, False)), daemon=True)
+    t.start()
+    assert _wait_for(lambda: __import__("os").path.exists(server.reply_file_path(1)))
+    reply_path = server.reply_file_path(1)
+    with open(reply_path, "a", encoding="utf-8") as f:
+        f.write("网页 AI 的回答\n第二行\n")
+    t.join(5)
+    assert box.get("r") == "网页 AI 的回答\n第二行"
+    assert not __import__("os").path.exists(reply_path)          # 已移走
+    assert (file_env / "processed" / "0001-reply.md").exists()    # 存档
+
+
+def test_file_mode_dot_means_empty(file_env):
+    import threading
+    box = {}
+    t = threading.Thread(target=lambda: box.setdefault("r", server.wait_for_file_reply(2, False)), daemon=True)
+    t.start()
+    _wait_for(lambda: __import__("os").path.exists(server.reply_file_path(2)))
+    with open(server.reply_file_path(2), "a", encoding="utf-8") as f:
+        f.write(".\n")
+    t.join(5)
+    assert box.get("r") == ""
+
+
+def test_file_mode_ignores_template_comment(file_env):
+    assert server._strip_html_comments(server.REPLY_TEMPLATE).strip() == ""
+    text = "<!-- 说明 -->\n真正的回复\n<!-- 尾注 -->"
+    assert server._strip_html_comments(text).strip() == "真正的回复"
+
+
+def test_request_markdown_contains_context_and_hint(file_env):
+    body = {
+        "model": "manual-gpt-4o",
+        "messages": [
+            {"role": "system", "content": "你是助手"},
+            {"role": "user", "content": [{"type": "text", "text": "看图"},
+                                          {"type": "image_url", "image_url": {"url": "http://a/b.png"}}]},
+        ],
+        "tools": [{"type": "function", "function": {"name": "read_file", "description": "读文件"}}],
+    }
+    path = server.write_request_file(3, body, True)
+    text = open(path, encoding="utf-8").read()
+    assert "# 会话请求 #0003" in text
+    assert "system" in text and "你是助手" in text
+    assert "[image] http://a/b.png" in text
+    assert "read_file" in text and "TOOLCALL" in text
+    assert "assistant" in text
+
+
+def test_file_mode_end_to_end_http(file_env):
+    """完整 HTTP 链路：请求文件生成 → 写回复文件 → 客户端拿到内容。"""
+    import threading, os, time
+    resp_box = {}
+    server.app.config.update(TESTING=True)
+
+    def call():
+        with server.app.test_client() as c:
+            resp_box["r"] = c.post(CHAT_ENDPOINT, json={
+                "model": "m", "messages": [{"role": "user", "content": "文件模式测试"}],
+            })
+
+    t = threading.Thread(target=call, daemon=True)
+    t.start()
+    assert _wait_for(lambda: os.path.isdir(server.REQUEST_DIR)
+                     and any(n.endswith("-request.md") for n in os.listdir(server.REQUEST_DIR)))
+    req_name = sorted(n for n in os.listdir(server.REQUEST_DIR) if n.endswith("-request.md"))[-1]
+    idx = int(req_name.split("-")[0])
+    req_path = os.path.join(server.REQUEST_DIR, req_name)
+    assert _wait_for(lambda: os.path.exists(server.reply_file_path(idx)))
+    assert "文件模式测试" in open(req_path, encoding="utf-8").read()
+    with open(server.reply_file_path(idx), "a", encoding="utf-8") as f:
+        f.write("来自文件的回复")
+    t.join(10)
+    assert t.is_alive() is False
+    assert resp_box["r"].get_json()["choices"][0]["message"]["content"] == "来自文件的回复"

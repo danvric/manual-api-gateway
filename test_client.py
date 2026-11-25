@@ -99,7 +99,7 @@ def do_embed(base: str, timeout: float, model: str) -> None:
 
 def do_chat(base: str, timeout: float, model: str, message: str, agent: bool) -> None:
     payload = chat_payload(model, message, False, agent)
-    print(f"→ POST {base}/chat/completions  (非流式，等你到终端输入回复…)")
+    print(f"→ POST {base}/chat/completions  (非流式，等待网关取到回复…)")
     t0 = time.time()
     with post(base + "/chat/completions", payload, timeout) as resp:
         body = json.loads(resp.read())
@@ -111,7 +111,7 @@ def do_chat(base: str, timeout: float, model: str, message: str, agent: bool) ->
 
 def do_stream(base: str, timeout: float, model: str, message: str, agent: bool) -> None:
     payload = chat_payload(model, message, True, agent)
-    print(f"→ POST {base}/chat/completions  (stream=true，等待回复期间会有 ': keepalive')")
+    print(f"→ POST {base}/chat/completions  (stream=true，等待期间会有 ': keepalive')")
     t0 = time.time()
     print("← 增量: ", end="", flush=True)
     with post(base + "/chat/completions", payload, timeout) as resp:

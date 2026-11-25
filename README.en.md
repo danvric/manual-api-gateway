@@ -89,6 +89,31 @@ Then, in another terminal:
 python test_client.py --agent    # fake an agent request with system prompt + tools + image
 ```
 
+## File-exchange workflow (default, best with a web AI)
+
+The gateway defaults to `MAG_REPLY_MODE=file`:
+
+```
+exchange/
+├── requests/0007-request.md    ← written by the gateway, drop it into your web AI
+├── replies/0007-reply.md       ← you paste the answer here and save
+└── processed/0007-reply.md     ← archived after pickup
+```
+
+1. A request arrives → printed in the terminal **and** written to
+   `exchange/requests/0007-request.md` (a ready-to-feed conversation transcript with
+   system prompt, history, tools and the task line).
+2. Hand that `.md` to a web AI (upload the file or paste its content).
+3. Paste the AI's answer into `exchange/replies/0007-reply.md` (a template is
+   pre-created; HTML comments are ignored) and **save**.
+4. Within ~0.4 s the gateway picks it up, moves it to `processed/`, and answers the client.
+
+Notes: file names must pair (`0007-request.md` ↔ `0007-reply.md`); a lone `.` means an
+empty reply; multiple requests can wait in parallel and the first saved wins; UTF-8 and
+GBK are both detected; `TOOLCALL:` lines become real `tool_calls`.
+
+Switch back to terminal input with `MAG_REPLY_MODE=terminal`.
+
 ## End-to-end: five steps
 
 1. **Run the server** (terminal A). It is now only for reading requests and typing replies.
@@ -170,6 +195,8 @@ TOOLCALL: {"name":"read_file","arguments":{"path":"README.md"}}
 | `MAG_MODEL` | `manual-gpt-4o` | default model id |
 | `MAG_MODELS` | built-in 4 | comma-separated ids returned by `/v1/models` |
 | `MAG_EMBED_DIM` | `1536` | embedding dimension — must match your client |
+| `MAG_REPLY_MODE` | `file` | `file` exchange / `terminal` stdin |
+| `MAG_EXCHANGE_DIR` | `./exchange` | file-mode inbox/outbox |
 | `MAG_LOG_DIR` | `./logs` | JSONL log directory |
 | `MAG_REPLY_END` | `.` | end-of-reply marker |
 | `MAG_HEARTBEAT` | `15` | SSE keepalive interval (seconds) |

@@ -54,7 +54,14 @@ PORT: int = int(os.getenv("MAG_PORT", "8000"))
 MODEL_NAME: str = os.getenv("MAG_MODEL", "manual-gpt-4o")
 EMBED_MODEL: str = os.getenv("MAG_EMBED_MODEL", "manual-embedding")
 EMBED_DIM: int = int(os.getenv("MAG_EMBED_DIM", "1536"))
-LOG_DIR: str = os.getenv("MAG_LOG_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs"))
+BASE_DIR: str = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR: str = os.getenv("MAG_LOG_DIR", os.path.join(BASE_DIR, "logs"))
+# 回复方式：file = 写文件交换（推荐给"网页 AI"工作流）；terminal = 终端 input
+REPLY_MODE: str = os.getenv("MAG_REPLY_MODE", "file").strip().lower()
+EXCHANGE_DIR: str = os.getenv("MAG_EXCHANGE_DIR", os.path.join(BASE_DIR, "exchange"))
+REQUEST_DIR: str = os.path.join(EXCHANGE_DIR, "requests")
+REPLY_DIR: str = os.path.join(EXCHANGE_DIR, "replies")
+PROCESSED_DIR: str = os.path.join(EXCHANGE_DIR, "processed")
 REPLY_END_MARKER: str = os.getenv("MAG_REPLY_END", ".")
 HEARTBEAT_SEC: float = float(os.getenv("MAG_HEARTBEAT", "15"))
 STREAM_CHUNK_SIZE: int = int(os.getenv("MAG_STREAM_CHUNK", "24"))
@@ -237,7 +244,7 @@ def print_request(idx: int, path: str, body: Dict[str, Any], client_ip: str, que
         eden(f"tools: {len(tools)} 个 -> {', '.join(names)[:300]}")
 
 
-def read_human_reply(idx: int, stream: bool) -> str:
+def read_stdin_reply(idx: int, stream: bool) -> str:
     """阻塞读取多行人工回复。单独一行 '.' 结束（可配置）。"""
     if AUTO_REPLY is not None:
         eden(f"[auto-reply] MAG_AUTO_REPLY 已设置，直接返回 {len(AUTO_REPLY)} chars")
@@ -265,6 +272,199 @@ def read_human_reply(idx: int, stream: bool) -> str:
 
 
 TOOLCALL_PREFIX = "toolcall:"
+
+
+# ---------------------------------------------------------------------------
+# 文件交换模式 / File exchange mode
+# ---------------------------------------------------------------------------
+
+REPLY_TEMPLATE = """<!--
+把网页 AI 的回复粘贴到这一行下面，然后保存本文件，网关就会自动取走并回给客户端。
+- 不要把这一整段注释删掉也没关系，网关会忽略 HTML 注释
+- 只写一行 . 表示"空回复"
+- 需要工具调用：单独写一行  TOOLCALL: {"name":"read_file","arguments":{"path":"README.md"}}
+- 保存后本文件会被移动到 exchange/processed/ 存档
+-->
+"""
+
+
+def ensure_exchange_layout() -> None:
+    """建好 exchange/ 目录结构与说明文件（幂等）。"""
+    try:
+        os.makedirs(REQUEST_DIR, exist_ok=True)
+        os.makedirs(REPLY_DIR, exist_ok=True)
+        os.makedirs(PROCESSED_DIR, exist_ok=True)
+        readme = os.path.join(EXCHANGE_DIR, "README.md")
+        if not os.path.exists(readme):
+            with open(readme, "w", encoding="utf-8") as f:
+                f.write(
+                    "# exchange/ 文件交换目录\n\n"
+                    "网关把每个请求写成 `requests/NNNN-request.md`，你把这份文件丢给网页 AI。\n\n"
+                    "在 `replies/NNNN-reply.md` 里粘贴 AI 的回答并保存，网关取走后会把它移到 `processed/`。\n\n"
+                    "- 只看请求：`requests/`\n"
+                    "- 写回复：`replies/`\n"
+                    "- 已处理存档：`processed/`\n"
+                )
+    except Exception as exc:  # pragma: no cover
+        eden(f"[!] 初始化 exchange/ 失败: {exc}")
+
+
+def _seq_tag(idx: int) -> str:
+    return f"{idx:04d}"
+
+
+def request_file_path(idx: int) -> str:
+    return os.path.join(REQUEST_DIR, f"{_seq_tag(idx)}-request.md")
+
+
+def reply_file_path(idx: int) -> str:
+    return os.path.join(REPLY_DIR, f"{_seq_tag(idx)}-reply.md")
+
+
+def _strip_html_comments(text: str) -> str:
+    import re
+    return re.sub(r"<!--.*?-->", "", text, flags=re.S)
+
+
+def read_text_smart(path: str) -> str:
+    """兼容 UTF-8(BOM) / GBK（Windows 记事本有时存成 ANSI）。"""
+    raw = open(path, "rb").read()
+    for enc in ("utf-8-sig", "utf-8", "gbk"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+def render_request_markdown(idx: int, body: Dict[str, Any], stream: bool) -> str:
+    """把请求渲染成一份可以直接丢给网页 AI 的 Markdown。"""
+    lines: List[str] = []
+    lines.append(f"# 会话请求 #{_seq_tag(idx)}")
+    lines.append("")
+    lines.append(f"- 时间：{now_str()}")
+    lines.append(f"- 模型：{body.get('model', MODEL_NAME)}")
+    lines.append(f"- 流式：{stream}")
+    params = {k: v for k, v in body.items() if k not in ("messages", "model", "stream", "tools")}
+    if params:
+        try:
+            lines.append(f"- 参数：`{json.dumps(params, ensure_ascii=False)}`")
+        except Exception:
+            pass
+    lines.append("")
+
+    messages = body.get("messages") or []
+    lines.append(f"## 上下文（{len(messages)} 条）")
+    lines.append("")
+    total_chars = 0
+    for i, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            lines.append(f"### [{i}] 非标准消息")
+            lines.append("```")
+            lines.append(str(msg)[:500])
+            lines.append("```")
+            continue
+        role = str(msg.get("role", "?"))
+        text, notes = flatten_content(msg.get("content"))
+        total_chars += len(text)
+        lines.append(f"### [{i}] {role}（{len(text)} chars）")
+        lines.append("")
+        lines.append(text if text else "_（无文本内容）_")
+        lines.append("")
+        for note in notes:
+            lines.append(f"> {note}")
+        if msg.get("tool_calls"):
+            names = []
+            for tc in msg.get("tool_calls") or []:
+                try:
+                    names.append(tc["function"]["name"])
+                except Exception:
+                    names.append("?")
+            lines.append(f"> 上一轮工具调用：{', '.join(names)}")
+        if msg.get("tool_call_id"):
+            lines.append(f"> tool_call_id: {msg.get('tool_call_id')}")
+        lines.append("")
+
+    tools = body.get("tools")
+    if tools:
+        lines.append("## 可用工具")
+        lines.append("")
+        for t in tools:
+            try:
+                fn = t["function"]
+                lines.append(f"- `{fn.get('name')}`：{fn.get('description', '')}")
+            except Exception:
+                lines.append(f"- `{str(t)[:80]}`")
+        lines.append("")
+        lines.append('如果你判断需要调用工具，请在回复里单独写一行：`TOOLCALL: {"name":"工具名","arguments":{...}}`；可写多行。')
+        lines.append("")
+
+    lines.append("## 任务")
+    lines.append("")
+    lines.append("请以 **assistant** 的身份，针对最后一条 user 消息给出回复。直接输出回答正文即可。")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_request_file(idx: int, body: Dict[str, Any], stream: bool) -> str:
+    ensure_exchange_layout()
+    path = request_file_path(idx)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(render_request_markdown(idx, body, stream))
+    except Exception as exc:  # pragma: no cover
+        eden(f"[!] 写请求文件失败: {exc}")
+    return path
+
+
+def wait_for_file_reply(idx: int, stream: bool) -> str:
+    """轮询 replies/NNNN-reply.md，文件一保存就把内容当作回复。"""
+    ensure_exchange_layout()
+    path = reply_file_path(idx)
+    try:
+        if not os.path.exists(path):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(REPLY_TEMPLATE)
+    except Exception as exc:  # pragma: no cover
+        eden(f"[!] 创建回复模板失败: {exc}")
+
+    eden(f"[#{idx}] 回复文件：{path}")
+    eden(f"[#{idx}] 把网页 AI 的回答粘进去并保存；只写一行 {REPLY_END_MARKER} 表示空回复")
+
+    started = time.time()
+    last_notice = started
+    while True:
+        try:
+            if os.path.exists(path):
+                body = _strip_html_comments(read_text_smart(path)).strip()
+                if body:
+                    if body == REPLY_END_MARKER:
+                        body = ""
+                    try:
+                        os.makedirs(PROCESSED_DIR, exist_ok=True)
+                        archive = os.path.join(PROCESSED_DIR, f"{_seq_tag(idx)}-reply.md")
+                        os.replace(path, archive)
+                    except Exception:  # pragma: no cover
+                        pass
+                    eden(f"[#{idx}] 收到文件回复（{len(body)} chars），已存档到 processed/")
+                    return body
+        except Exception as exc:  # pragma: no cover
+            eden(f"[!] 读回复文件失败: {exc}")
+
+        if time.time() - last_notice > 60:
+            eden(f"[#{idx}] 仍在等待 {os.path.basename(path)} …")
+            last_notice = time.time()
+        time.sleep(0.4)
+
+
+def read_human_reply(idx: int, stream: bool = False) -> str:
+    """统一的取回复入口：自动回复 / 文件模式 / 终端模式。"""
+    if AUTO_REPLY is not None:
+        eden(f"[auto-reply] MAG_AUTO_REPLY 已设置，直接返回 {len(AUTO_REPLY)} chars")
+        return AUTO_REPLY
+    if REPLY_MODE == "file":
+        return wait_for_file_reply(idx, stream)
+    return read_stdin_reply(idx, stream)
 
 
 def parse_human_reply(reply: str) -> Tuple[str, List[Dict[str, Any]]]:
@@ -525,6 +725,10 @@ def chat_completions() -> Response:
     client_ip = request.remote_addr or "-"
 
     print_request(idx, "/v1/chat/completions", body, client_ip, queue_len)
+    if REPLY_MODE == "file":
+        req_path = write_request_file(idx, body, stream)
+        eden(f"[#{idx}] 请求文件：{req_path}")
+        eden(f"[#{idx}] 把上面这个 .md 文件整份丢给网页 AI，然后把它的回答粘进对应的回复文件")
 
     try:
         if stream:
@@ -571,7 +775,10 @@ def blocking_chat(idx: int, body: Dict[str, Any], model: str, completion_id: str
 
 
 def _locked_reply(idx: int, stream: bool) -> str:
+    """文件模式各请求互不阻塞；终端模式才需要串行化输入。"""
     try:
+        if REPLY_MODE == "file":
+            return read_human_reply(idx, stream=stream)
         with INPUT_LOCK:
             return read_human_reply(idx, stream=stream)
     finally:
@@ -728,11 +935,15 @@ def main() -> None:
   服务地址 : http://{HOST}:{PORT}/v1
   模型名   : {MODEL_NAME}
   Embedding: {EMBED_MODEL}  (dim={EMBED_DIM})
+  回复方式 : {REPLY_MODE}（file = exchange/ 文件交换，terminal = 终端输入）
+  文件交换 : {REQUEST_DIR}
+             {REPLY_DIR}
   日志     : {os.path.join(LOG_DIR, "requests.jsonl")}
   结束标记 : 单独一行 "{REPLY_END_MARKER}" 提交回复（EOF / Ctrl-D 也可以）
   提示     : 服务端不设超时；请把客户端 timeout 调到 >= 3600s
 """
     eden(banner)
+    ensure_exchange_layout()
     # 默认关闭 Werkzeug 的访问日志，避免打断人工阅读请求内容；MAG_ACCESS_LOG=1 可打开
     if os.getenv("MAG_ACCESS_LOG", "0") != "1":
         logging.getLogger("werkzeug").setLevel(logging.ERROR)
