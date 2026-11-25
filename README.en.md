@@ -1,0 +1,204 @@
+# Manual API Gateway
+
+[![Python](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
+[![Flask](https://img.shields.io/badge/flask-3.x-000000)](https://flask.palletsprojects.com/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Tests](https://img.shields.io/badge/tests-23%20passed-brightgreen)](tests/)
+
+**A local OpenAI-compatible server where *you* are the model.**
+Your client thinks it is calling a remote LLM API. In reality the request is printed
+to your terminal, you type the answer, and the gateway returns it in the exact
+OpenAI response format the client expects.
+
+[中文](README.md) · [Troubleshooting](TROUBLESHOOTING.md) · [How it works](#how-it-works)
+
+---
+
+## Why
+
+A lot of open-source AI tooling (DeepTutor, DeepSeek Harness, coding agents, agent
+frameworks) hard-requires a remote API key and speaks one dialect: OpenAI-compatible
+HTTP/JSON (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`). With no budget for
+tokens and no GPU for a local model, these tools are simply unusable.
+
+This project intercepts that layer:
+
+```
+ DeepTutor / dsh / OpenAI SDK
+          │  POST http://127.0.0.1:8000/v1/chat/completions
+          ▼
+ ┌───────────────────────────────┐
+ │  Manual API Gateway (Flask)   │
+ │  1. parse & pretty-print      │
+ │  2. wait for you to type      │
+ │  3. return valid OpenAI JSON  │
+ └───────────────────────────────┘
+          ▼
+   logs/requests.jsonl  (full audit trail)
+```
+
+Zero cost, zero ban risk, fully observable — no web-UI reverse engineering, no cookie
+reuse, no third-party wrapper, so no terms-of-service to break.
+
+## Features
+
+| Endpoint / feature | Notes |
+| --- | --- |
+| `POST /v1/chat/completions` | prints every message (system/user/assistant), `tools`, multimodal parts |
+| `POST ...` with `stream: true` | SSE chunks with `: keepalive` comments while you type |
+| `POST /v1/embeddings` | deterministic SHA-256 pseudo-vectors, configurable dim (default 1536), L2-normalized |
+| `GET /v1/models` | model list so clients do not fail at startup |
+| Multi-line reply | submit with a single `.` line — paste long Markdown freely |
+| Serialized requests | one thread-lock around prompt+input; queue length is printed |
+| JSONL audit log | request, params, multimodal summary, reply, duration |
+| CORS | usable from browser-based UIs |
+| Error safety | every exception returns OpenAI-style error JSON, the server never dies |
+
+Out of scope: local model inference, web-UI scrapers, key pools / billing, production
+auth and HA. This is a personal dev/debug tool.
+
+## Quick start
+
+```bash
+git clone <this-repo> manual-api-gateway
+cd manual-api-gateway
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env      # optional
+python server.py
+```
+
+Then, in another terminal:
+
+```bash
+python test_client.py --agent    # fake an agent request with system prompt + tools + image
+```
+
+The request appears in the server terminal; type your answer, finish with a lone `.`.
+
+## A request, in the terminal
+
+```
+==============================================================================
+[2026-11-25 11:11:32] #2 POST /v1/chat/completions  model=manual-gpt-4o  stream=False
+messages: 4 条
+------------------------------------------------------------------------------
+  [0] system     (88 chars)
+      | You are a coding agent. You can inspect the workspace ...
+  [1] user       (18 chars)
+      | 帮我看一下这个仓库的结构，然后说明它做什么。
+  [2] assistant  (8 chars)
+      | 好的，我先列出目录。
+  [3] user       (18 chars)
+      | 顺便看一下这张架构图。
+      | [image] https://example.com/arch.png
+------------------------------------------------------------------------------
+tools: 2 个 -> read_file, run_shell
+------------------------------------------------------------------------------
+[#2] 请输入回复（多行；单独一行 . 结束）
+你好，我是人工回复。
+.
+```
+
+## Endpoints
+
+| Method | Path | Description |
+| --- | --- | --- |
+| POST | `/v1/chat/completions` | main endpoint, SSE when `stream: true` |
+| POST | `/v1/embeddings` | `input`: string / array of strings / array of token ids |
+| GET | `/v1/models` | `{object: "list", data: [...]}` |
+| GET | `/v1/models/<id>` | single model, 404 + OpenAI error otherwise |
+| GET | `/health` | `{status, waiting_for_input, uptime_sec}` |
+
+## Configuration
+
+| Env var | Default | Meaning |
+| --- | --- | --- |
+| `MAG_HOST` | `127.0.0.1` | bind address (`0.0.0.0` for LAN/containers) |
+| `MAG_PORT` | `8000` | port |
+| `MAG_MODEL` | `manual-gpt-4o` | default model id |
+| `MAG_MODELS` | built-in 4 | comma-separated ids returned by `/v1/models` |
+| `MAG_EMBED_DIM` | `1536` | embedding dimension — must match your client |
+| `MAG_LOG_DIR` | `./logs` | JSONL log directory |
+| `MAG_REPLY_END` | `.` | end-of-reply marker |
+| `MAG_HEARTBEAT` | `15` | SSE keepalive interval (seconds) |
+| `MAG_STREAM_CHUNK` | `24` | characters per SSE data chunk |
+| `MAG_DISPLAY_LIMIT` | `0` | truncate printed messages (0 = off) |
+| `MAG_ACCESS_LOG` | `0` | set `1` to enable Werkzeug access logs |
+| `MAG_AUTO_REPLY` | unset | skip human input (CI / automated tests) |
+
+## Connecting a client
+
+> Set the client **request timeout to ≥ 3600 s**. You are a human; the default 30 s will fail.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="sk-manual", timeout=3600)
+print(client.chat.completions.create(
+    model="manual-gpt-4o",
+    messages=[{"role": "user", "content": "hello"}],
+).choices[0].message.content)
+```
+
+For DeepTutor / dsh and friends, point their base URL at `http://127.0.0.1:8000/v1`,
+use any API key (nothing is validated), model `manual-gpt-4o`. Exact key names differ —
+follow each project's docs; `.env.example` lists likely candidates.
+
+## How it works
+
+1. **Embeddings are pseudo-random but deterministic.** Same text → same vector, so
+   knowledge-base flows never crash; semantic search degrades to exact-text matching.
+   If you need real semantics, forward only `/v1/embeddings` elsewhere — the chat
+   endpoint can stay manual.
+2. **No server-side timeout.** HTTP has no mandatory read timeout: if the server does
+   not answer, the connection simply hangs. Real timeouts come from clients or proxies,
+   so configure them there; SSE heartbeats keep streaming connections alive.
+3. **Requests are serialized.** Human replies are inherently single-threaded, so one
+   lock covers "print + wait for input".
+
+## Project layout
+
+```
+manual-api-gateway/
+├── server.py               # the whole gateway
+├── test_client.py          # stdlib-only fake client
+├── requirements.txt / requirements-dev.txt
+├── .env.example
+├── tests/                  # 23 offline pytest cases
+├── README.md / README.en.md
+├── TROUBLESHOOTING.md
+└── logs/                   # created at runtime, gitignored
+```
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+Fully offline: Flask test client plus `MAG_AUTO_REPLY`, and dedicated tests that swap
+`sys.stdin` to verify multi-line / end-marker parsing.
+
+## Roadmap
+
+- [ ] Preset replies for heartbeats and repeated system prompts
+- [ ] Web UI to browse history and reply from the browser
+- [ ] Human-authored `tool_calls`
+- [ ] Optional upstream forwarding (swap chat internals, keep the contract)
+
+## Troubleshooting
+
+See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) (timeouts, CORS, dimension mismatch, stream
+400s, port conflicts, Windows encoding).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+
+## Disclaimer
+
+For local development and learning: watching what agent frameworks really send — system
+prompts, tool calls, multi-turn context. It proxies nothing, scrapes nothing, and stores
+no real API key. Respect the terms of the clients and services you use.
