@@ -64,11 +64,24 @@ auth and HA. This is a personal dev/debug tool.
 ```bash
 git clone <this-repo> manual-api-gateway
 cd manual-api-gateway
-python3 -m venv .venv && source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate   # macOS / Linux
 pip install -r requirements.txt
 cp .env.example .env      # optional
 python server.py
 ```
+
+**Windows** (no `source`, and `python3` may not exist — use `python`):
+
+```bat
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+python server.py
+```
+
+PowerShell: `.venv\Scripts\Activate.ps1` (add
+`Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` if scripts are blocked).
+Or just double-click **`run.bat`**, which creates the venv, installs deps and starts the server.
 
 Then, in another terminal:
 

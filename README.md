@@ -59,12 +59,33 @@
 git clone <this-repo> manual-api-gateway
 cd manual-api-gateway
 
-python3 -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+python3 -m venv .venv && source .venv/bin/activate   # macOS / Linux
 pip install -r requirements.txt
 
 cp .env.example .env        # 可选，改端口/维度/日志目录
 python server.py
 ```
+
+**Windows（CMD）** —— Windows 没有 `source`，`python3` 也可能不存在，用下面的写法：
+
+```bat
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+python server.py
+```
+
+**Windows（PowerShell）**：
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python server.py
+```
+
+若报"禁止运行脚本"，先执行 `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`。
+或者直接双击仓库里的 **`run.bat`**：它会自动建 venv、装依赖、起服务。
 
 看到这个横幅就成功了：
 

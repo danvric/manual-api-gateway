@@ -8,10 +8,11 @@
 | `stream=true` 返回 400 或客户端解析失败 | SSE 格式 / 客户端自身兼容性 | [4. 流式](#4-stream-流式) |
 | `OSError: [Errno 98] Address already in use` | 8000 端口被占 | [5. 端口](#5-端口占用) |
 | 终端里中文变成方块或乱码 | 终端编码 | [6. 编码](#6-windows--终端编码) |
-| 启动就报 `ModuleNotFoundError: flask` | 没在虚拟环境里装依赖 | [7. 依赖](#7-依赖) |
-| `logs/requests.jsonl` 找不到 | 日志目录是相对路径，取决于启动目录 | [8. 日志](#8-日志) |
+| Windows 报 `'source' 不是内部或外部命令` | 用了 Linux 的激活写法 | [7. Windows 命令](#7-windows-上的命令写法) |
+| 启动就报 `ModuleNotFoundError: flask` | 没在虚拟环境里装依赖 | [8. 依赖](#8-依赖) |
+| `logs/requests.jsonl` 找不到 | 日志目录是相对路径，取决于启动目录 | [9. 日志](#9-日志) |
 | Agent 只说话不调用工具 / `tool_calls` 为空 | 回复里没写 `TOOLCALL:` 行 | [12. 工具调用](#12-工具调用--agent-循环) |
-| 多请求同时到达，终端提示交错 | 用了多进程/多 worker 部署 | [9. 并发](#9-并发与排队) |
+| 多请求同时到达，终端提示交错 | 用了多进程/多 worker 部署 | [10. 并发](#10-并发与排队) |
 
 ---
 
@@ -107,7 +108,26 @@ taskkill /PID <pid> /F
 - 在 CMD 里粘贴大段多行文本时，`Ctrl+V` 可能只贴入首行；建议用 Windows Terminal 或 `winpty`。
 - **不要**用 `pythonw.exe` 运行，它没有 stdin，人工输入会立刻 EOF。
 
-## 7. 依赖
+## 7. Windows 上的命令写法
+
+```
+'source' 不是内部或外部命令，也不是可运行的程序
+```
+
+Windows 的 CMD / PowerShell **没有 `source` 命令**，也没有 `python3`，正确顺序：
+
+```bat
+python -m venv .venv          :: 或 py -3 -m venv .venv
+.venv\Scripts\activate        :: PowerShell: .\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python server.py
+```
+
+- PowerShell 提示 "禁止运行脚本" → `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`
+- 嫌麻烦就直接双击仓库根目录的 `run.bat`
+- 虚拟环境没激活也能跑（前提是全局已装 flask），但建议激活，避免版本冲突
+
+## 8. 依赖
 
 ```bash
 python -c "import sys; print(sys.executable)"   # 确认用的是装了 flask 的解释器
@@ -117,7 +137,7 @@ python -c "import flask, flask_cors; print('ok')"
 
 `python-dotenv` 缺失只会导致 `.env` 不自动加载，服务仍可启动；其余两个是硬依赖。
 
-## 8. 日志
+## 9. 日志
 
 - 默认写 `logs/requests.jsonl`，`MAG_LOG_DIR` 是**相对启动目录**解析的。用 systemd/supervisor 启动时请写绝对路径。
 - 每行一个 JSON；可以用 jq 复盘：
@@ -129,19 +149,20 @@ python -c "import flask, flask_cors; print('ok')"
 - 流式请求的日志在**人工回复完成时**写入（即使客户端中途断开也会留档）。
 - 日志可能包含敏感内容（你的系统提示词、代码片段），已在 `.gitignore` 中排除，**不要提交**。
 
-## 9. 并发与排队
+## 10. 并发与排队
 
 - 人工输入只能串行，网关用一把线程锁排队，终端会打印 `(排队 N)`。
 - **不要**用多 worker 部署（`gunicorn -w 4`、`uwsgi --processes`、`flask run` 的多进程模式）：每个进程有自己的终端和锁，会互相抢 stdin。本项目只支持 `python server.py` 的单进程多线程模式。
 - 如果一个请求卡在"等待输入"，后面的请求会一直等着——这是设计行为。想取消，直接在第一个请求里输入 `.` 提交一个空回复即可（客户端会收到空 content，通常能继续下一轮）。
 
-## 10. 客户端启动校验失败
+## 11. 客户端启动校验失败
 
 有些客户端启动时会调 `/v1/models`，有些还会调 `/v1/completions`、`/v1/models/<id>`：
 
 - `/v1/models`、`/v1/models/<id>` 已实现。
 - 如果日志里出现未实现的路径（如 `/v1/completions` 返回 404），把路径记下来提 issue——这是本项目最容易被忽略的兼容缺口。
 - 客户端如果校验 API Key 格式，填一个形如 `sk-manual-xxxx` 的字符串即可；网关不校验。
+- 浏览器、curl 或系统探活会顺手请求 `/favicon.ico`、`/robots.txt`，网关返回 404 JSON（不写日志、不报错），这是正常的。
 
 ## 12. 工具调用 / Agent 循环
 
