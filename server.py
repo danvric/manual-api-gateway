@@ -43,6 +43,7 @@ except Exception:  # pragma: no cover - dotenv 只是便利功能
 
 from flask import Flask, Response, jsonify, request, stream_with_context
 from flask_cors import CORS
+from werkzeug.exceptions import HTTPException
 
 # ---------------------------------------------------------------------------
 # 配置 / Configuration
@@ -709,8 +710,13 @@ def _finish_request(idx: int, body: Dict[str, Any], model: str, completion_id: s
 
 
 @app.errorhandler(Exception)
-def handle_any_error(exc: Exception) -> Tuple[Response, int]:  # pragma: no cover
-    eden(f"[!] 未捕获异常: {exc!r}")
+def handle_any_error(exc: Exception) -> Tuple[Response, int]:
+    """HTTP 异常（404/405 等）按原状态码返回，其余才记内部错误。"""
+    if isinstance(exc, HTTPException):
+        status = exc.code or 400
+        return oai_error(f"{status} {exc.name}: {exc.description}", status,
+                         "invalid_request_error", "http_error")
+    eden(f"[!] 未捕获异常: {exc!r}")  # pragma: no cover
     return oai_error(f"Gateway internal error: {exc}", 500, "server_error", "internal_error")
 
 

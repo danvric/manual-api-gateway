@@ -336,3 +336,18 @@ def test_log_records_tool_calls(client, log_file, monkeypatch):
     client.post(CHAT_ENDPOINT, json={"messages": [{"role": "user", "content": "x"}]})
     lines = [json.loads(x) for x in log_file.read_text(encoding="utf-8").splitlines()]
     assert lines[-1]["tool_calls"][0]["name"] == "f"
+
+
+def test_unknown_route_is_404_json(client):
+    """浏览器探 /favicon.ico 之类不应变成 500 或刷"未捕获异常"日志。"""
+    resp = client.get("/favicon.ico")
+    assert resp.status_code == 404
+    body = resp.get_json()
+    assert body["error"]["code"] == "http_error"
+    assert "404" in body["error"]["message"]
+
+
+def test_wrong_method_is_405(client):
+    resp = client.get("/v1/chat/completions")
+    assert resp.status_code == 405
+    assert resp.get_json()["error"]["code"] == "http_error"
