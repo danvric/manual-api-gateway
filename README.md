@@ -3,12 +3,13 @@
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![Flask](https://img.shields.io/badge/flask-3.x-000000)](https://flask.palletsprojects.com/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-23%20passed-brightgreen)](tests/)
+[![Tests](https://img.shields.io/badge/tests-29%20passed-brightgreen)](tests/)
+[![Verified](https://img.shields.io/badge/verified-openai%20%7C%20langchain%20%7C%20node-success)](examples/)
 
 **一个「人工充当大模型」的本地 OpenAI 兼容服务器。**
 客户端以为自己在调远端 API，实际上请求被打印到你的终端，你读完手写回复，服务再按 OpenAI 标准格式还回去。
 
-[English](README.en.md) · [故障排查](TROUBLESHOOTING.md) · [架构说明](#它是怎么工作的)
+[English](README.en.md) · [故障排查](TROUBLESHOOTING.md) · [实测记录](#实测记录) · [架构说明](#它是怎么工作的)
 
 ---
 
@@ -19,7 +20,7 @@
 本项目把这一层拦下来：
 
 ```
- DeepTutor / dsh / OpenAI SDK
+ DeepTutor / dsh / OpenAI SDK / LangChain
           │  POST http://127.0.0.1:8000/v1/chat/completions
           ▼
  ┌───────────────────────────────┐
@@ -43,9 +44,10 @@
 | `POST /v1/chat/completions` (stream) | SSE 流式返回，等待输入期间发 `: keepalive` 心跳防断连 |
 | `POST /v1/embeddings` | 基于 SHA-256 的确定性伪向量，维度可配（默认 1536），L2 归一化 |
 | `GET /v1/models` | 模型列表，避免客户端启动时因拉不到模型而报错 |
+| **tool_calls** | 人工写一行 `TOOLCALL: {...}` 即可返回工具调用，Agent 框架的工具循环能真正跑起来 |
 | 多行人工回复 | 单独一行 `.` 提交，适合贴长篇 Markdown |
 | 请求串行化 | 线程锁保证同一时刻只有一人在终端输入，排队数会打印出来 |
-| JSONL 审计日志 | 请求、参数、多模态摘要、回复、耗时全部落盘 |
+| JSONL 审计日志 | 请求、参数、多模态摘要、回复、工具调用、耗时全部落盘 |
 | CORS | 浏览器端 Web UI 可直接调用 |
 | 异常兜底 | 任何异常都返回 OpenAI 风格的 error JSON，服务不崩 |
 
@@ -75,13 +77,55 @@ python server.py
   Embedding: manual-embedding  (dim=1536)
 ```
 
-另开一个终端，给自己发一条请求：
+## 端到端使用：五步
+
+1. **起服务**（终端 A）：`python server.py`。终端 A 从此只看请求和敲回复，不用再干别的。
+2. **配客户端**：把它的 base url 改成 `http://127.0.0.1:8000/v1`，API Key 随便填（`sk-manual`），模型填 `manual-gpt-4o`，**请求超时 ≥ 3600s**。
+3. **客户端发消息**：终端 A 里会完整打印 system prompt、多轮上下文、tools、多模态片段。
+4. **你写回复**（终端 A）：多行随你写，最后单独一行输入 `.` 回车提交。
+5. **客户端收到答案**。全过程同时写入 `logs/requests.jsonl`，随时可复盘。
+
+先用模拟客户端自测一遍（终端 B）：
 
 ```bash
-python test_client.py --agent      # 模拟 Agent 框架发一条带 system+工具+图片的请求
+python test_client.py --agent      # 带 system + 多轮 + tools + 图片的复杂请求
+python test_client.py --stream     # 流式
+python test_client.py --all        # models + embeddings + chat + stream
 ```
 
-终端会打印完整请求，然后提示你输入回复；输入完敲单独一行 `.` 回车。客户端那边就收到了"模型"的答复。
+## 回复怎么写
+
+在「请输入回复」提示之后，终端 A 里可以写三种东西，全部用单独一行 `.` 结束：
+
+**1. 普通文本 / Markdown**
+
+```
+这是人工回复的第一段。
+
+- 支持贴代码块、表格、列表
+- 想写多长写多长
+.
+```
+
+**2. 空回复**（让客户端继续下一轮，或放弃当前请求）
+
+```
+.
+```
+
+**3. 工具调用**（Agent 框架必需）—— 每行一个，可写多行：
+
+```
+我先读一下 README，再回答。
+TOOLCALL: {"name":"read_file","arguments":{"path":"README.md"}}
+.
+```
+
+于是客户端会收到 `finish_reason: "tool_calls"`、`content: null`，以及一个合法的
+`tool_calls[0].function = {name, arguments}`；框架自己执行工具后会把结果再发回来，
+你接着给最终答案即可。
+
+> 没有 `TOOLCALL` 行就是普通文本回复，行为完全向后兼容。
 
 ## 一次请求长什么样
 
@@ -105,9 +149,11 @@ messages 总文本长度: 132 chars
 tools: 2 个 -> read_file, run_shell
 ------------------------------------------------------------------------------
 [#2] 请输入回复（多行；单独一行 . 结束；空行直接 . 表示空回复）
-你好，我是人工回复。
+     需要工具调用时写一行：TOOLCALL: {"name":"read_file","arguments":{"path":"README.md"}}
+TOOLCALL: {"name":"read_file","arguments":{"path":"README.md"}}
 .
-[#2] 回复长度 9 chars
+[#2] 回复长度 68 chars
+[#2] 解析到 1 个 tool_call -> read_file
 [#2] 已返回 JSON，耗时 1830 ms
 ==============================================================================
 ```
@@ -116,7 +162,7 @@ tools: 2 个 -> read_file, run_shell
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/v1/chat/completions` | 主接口，支持 `stream=true` 的 SSE |
+| POST | `/v1/chat/completions` | 主接口，支持 `stream=true` 的 SSE 与 `tool_calls` |
 | POST | `/v1/embeddings` | `input` 支持字符串 / 字符串数组 / token id 数组 |
 | GET | `/v1/models` | 返回 `{object: "list", data: [...]}` |
 | GET | `/v1/models/<id>` | 单个模型；不存在返回 404 + OpenAI error |
@@ -145,7 +191,7 @@ tools: 2 个 -> read_file, run_shell
 
 > 所有客户端的 **请求超时必须 ≥ 3600s**。你是人，打字要时间；默认 30s 超时必然失败。
 
-**OpenAI SDK**
+**OpenAI SDK（Python）**
 
 ```python
 from openai import OpenAI
@@ -157,31 +203,74 @@ print(client.chat.completions.create(
 ).choices[0].message.content)
 ```
 
+**OpenAI SDK（Node）**
+
+```js
+import OpenAI from "openai";
+const client = new OpenAI({ baseURL: "http://127.0.0.1:8000/v1", apiKey: "sk-manual", timeout: 3600_000 });
+const resp = await client.chat.completions.create({ model: "manual-gpt-4o", messages: [{ role: "user", content: "你好" }] });
+```
+
+**LangChain（Agent + 工具循环）**
+
+```python
+llm = ChatOpenAI(model="manual-gpt-4o", base_url="http://127.0.0.1:8000/v1",
+                 api_key="sk-manual", timeout=3600)
+llm.bind_tools([read_file]).invoke(messages)   # 网关回 tool_calls，框架执行工具后再回问
+```
+
 **DeepTutor / dsh 等**：在它们的设置里把 base url 指向 `http://127.0.0.1:8000/v1`，API Key 随便填（服务端不校验），模型填 `manual-gpt-4o`。具体键名以各项目官方文档为准（`LLM_API_BASE` / `LLM_HOST` / `EMBEDDING_API_BASE` 之类），`.env.example` 里给了方向性示例。
+
+## 实测记录
+
+2026-11-25，本机（Linux / Python 3.12 / Node 22）针对真实第三方 SDK 的验证，脚本都在 [`examples/`](examples/)：
+
+| 客户端 | 版本 | 覆盖 | 结果 |
+| --- | --- | --- | --- |
+| `openai` Python SDK | 3.59.0 | models / 非流式 / 流式 SSE / embeddings / tool_calls | **5/5 PASS** |
+| `langchain-openai` `ChatOpenAI` | 1.8.5 | 真实 Agent 两轮循环：bind_tools → 执行工具 → 最终答案 | **PASS** |
+| `openai` Node SDK | 7.64.0 | 同 Python 的五项 | **5/5 PASS** |
+| `curl` | — | CORS 预检（`OPTIONS`）+ 带 `Origin` 的实际 POST | **PASS** |
+| 心跳保活 | — | 客户端 `timeout=20s`，服务端静默 **45s** 后才给回复 | **PASS**（未超时） |
+| 并发排队 | — | 两个请求同时到达，第二个打印 `(排队 1)`，各自拿到对应回复 | **PASS** |
+
+自己复跑：
+
+```bash
+python examples/openai_sdk_check.py --base http://127.0.0.1:8000/v1
+python examples/langchain_agent_check.py --base http://127.0.0.1:8000/v1
+# Node（需先 npm install openai）
+OPENAI_BASE_URL=http://127.0.0.1:8000/v1 node examples/node_sdk_check.mjs
+```
 
 ## 它是怎么工作的
 
-三个关键设计决策：
+四个关键设计决策：
 
 1. **Embedding 用伪向量。** 零硬件前提下的唯一解：同一文本永远得到同一向量，知识库流程不会报错，但**语义检索能力退化为"完全相同文本匹配"**。需要真语义时，把 embeddings 单独转发到别的免费渠道，对话接口继续人工——两者解耦。
-2. **服务端不设超时。** HTTP 本身没有强制读超时，服务端不返回，连接就挂起；断开一定来自客户端或中间代理。所以超时只能靠在客户端配置，以及流式请求的 SSE 心跳保活。
+2. **服务端不设超时。** HTTP 本身没有强制读超时，服务端不返回，连接就挂起；断开一定来自客户端或中间代理。所以超时只能靠在客户端配置，以及流式请求的 SSE 心跳保活（实测 20s 超时的客户端能扛过 45s 静默）。
 3. **请求串行化。** 人工回复本质单线程，用一把锁把"打印 + 等待输入"整体串起来，避免多请求同时抢终端。
+4. **工具调用靠人工写 `TOOLCALL` 行。** 这是让 Agent 框架真正跑起来的最小代价方案：不改变 OpenAI 契约，只是把"模型决定调用工具"换成"人来决定"。
 
 ## 项目结构
 
 ```
 manual-api-gateway/
-├── server.py               # 主服务（唯一核心资产）
-├── test_client.py          # 纯标准库模拟客户端
+├── server.py                      # 主服务（唯一核心资产）
+├── test_client.py                 # 纯标准库模拟客户端
+├── examples/
+│   ├── openai_sdk_check.py        # 官方 Python SDK 五项验证
+│   ├── langchain_agent_check.py   # LangChain Agent 工具循环验证
+│   └── node_sdk_check.mjs         # 官方 Node SDK 五项验证
 ├── requirements.txt
 ├── requirements-dev.txt
 ├── .env.example
 ├── tests/
 │   ├── conftest.py
-│   └── test_server.py      # 23 个用例：端点 / SSE / 日志 / 输入解析
+│   └── test_server.py             # 29 个用例
 ├── README.md / README.en.md
 ├── TROUBLESHOOTING.md
-└── logs/                   # 运行时生成，已 .gitignore
+└── logs/                          # 运行时生成，已 .gitignore
 ```
 
 ## 测试
@@ -191,18 +280,18 @@ pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-测试完全离线：用 Flask test client + `MAG_AUTO_REPLY` 跳过人工输入，另有用例直接替换 `sys.stdin` 验证多行/结束标记解析。
+29 个用例完全离线：Flask test client + `MAG_AUTO_REPLY` 跳过人工输入；另有用例替换 `sys.stdin` 验证多行/结束标记解析，以及 `TOOLCALL` 的解析与流式输出。
 
 ## Roadmap
 
+- [x] 工具调用（`tool_calls`）的人工构造语法
 - [ ] F8 预设回复模板：心跳探测、系统提示类重复请求自动应答
 - [ ] F9 Web 管理界面：浏览器里看历史请求、批量回复
-- [ ] 工具调用（`tool_calls`）的人工构造语法
 - [ ] 可选转发：把 chat 内部实现换成免费额度聚合，接口契约不变
 
 ## 常见问题
 
-超时、CORS、维度不匹配、stream 报 400、端口占用、Windows 终端乱码——见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)。
+超时、CORS、维度不匹配、stream 报 400、端口占用、Windows 终端乱码、Agent 一直要工具调用——见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)。
 
 ## 许可证
 

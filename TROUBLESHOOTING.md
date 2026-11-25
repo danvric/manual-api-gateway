@@ -10,6 +10,7 @@
 | 终端里中文变成方块或乱码 | 终端编码 | [6. 编码](#6-windows--终端编码) |
 | 启动就报 `ModuleNotFoundError: flask` | 没在虚拟环境里装依赖 | [7. 依赖](#7-依赖) |
 | `logs/requests.jsonl` 找不到 | 日志目录是相对路径，取决于启动目录 | [8. 日志](#8-日志) |
+| Agent 只说话不调用工具 / `tool_calls` 为空 | 回复里没写 `TOOLCALL:` 行 | [12. 工具调用](#12-工具调用--agent-循环) |
 | 多请求同时到达，终端提示交错 | 用了多进程/多 worker 部署 | [9. 并发](#9-并发与排队) |
 
 ---
@@ -142,7 +143,36 @@ python -c "import flask, flask_cors; print('ok')"
 - 如果日志里出现未实现的路径（如 `/v1/completions` 返回 404），把路径记下来提 issue——这是本项目最容易被忽略的兼容缺口。
 - 客户端如果校验 API Key 格式，填一个形如 `sk-manual-xxxx` 的字符串即可；网关不校验。
 
-## 11. 还是不行
+## 12. 工具调用 / Agent 循环
+
+**现象 A：Agent 一直"只说话不干活"，日志里 `tool_calls` 永远是空。**
+原因：你在终端只写了普通文本。要触发工具调用，必须在回复里写一行：
+
+```
+TOOLCALL: {"name":"read_file","arguments":{"path":"README.md"}}
+```
+
+网关会返回 `finish_reason: "tool_calls"`、`content: null` 和 `tool_calls[0]`。
+
+**现象 B：`TOOLCALL` 行被当成正文发出去了。**
+三种原因：① `arguments` 里的 JSON 不合法（会原样当文本，绝不 500）；② 缺 `name` 字段；
+③ 前缀拼错。正确形式是 `TOOLCALL:`（大小写不敏感），后接一个合法 JSON 对象。
+可以先用 `python -c "import server; print(server.parse_human_reply('TOOLCALL: {...}'))"` 验证解析结果。
+
+**现象 C：框架报 `tool_call_id not found` / 工具结果对不上。**
+多轮里要把框架回传的 `tool_call_id` 原样带上；本网关每次调用都会生成新的 `call_xxx`，
+但它不校验历史，所以你只要按框架的正常流程走就行。
+
+**现象 D：想要并行多个工具。**
+在回复里写多行 `TOOLCALL:`，每行一个；网关会返回多个 `tool_calls`（index 递增）。
+注意部分框架的并行工具调用需要模型同时给出多个 call，这一点已支持。
+
+**现象 E：流式下工具调用收不到。**
+本网关在 SSE 里以整包形式发送 `delta.tool_calls`（不是逐字符拼参数），
+`openai` / LangChain / LangChain.js 都能正确解析；自研解析器请按 OpenAI 规范处理
+`index` 与 `id` 合并逻辑。
+
+## 13. 还是不行
 
 按这个顺序抓证据，再提 issue：
 
