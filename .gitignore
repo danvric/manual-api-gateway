@@ -24,3 +24,7 @@ Thumbs.db
 # 打包产物
 *.zip
 dist/
+
+# Node（examples 里可选跑 Node SDK 验证）
+node_modules/
+package-lock.json
