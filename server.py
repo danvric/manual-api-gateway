@@ -244,6 +244,7 @@ def read_human_reply(idx: int, stream: bool) -> str:
 
     eden("-" * 78)
     eden(f"[#{idx}] 请输入回复（多行；单独一行 {REPLY_END_MARKER} 结束；空行直接 {REPLY_END_MARKER} 表示空回复）")
+    eden('        需要工具调用时写一行：TOOLCALL: {"name":"read_file","arguments":{"path":"README.md"}}')
     lines: List[str] = []
     while True:
         try:
@@ -260,6 +261,52 @@ def read_human_reply(idx: int, stream: bool) -> str:
     reply = "\n".join(lines).strip("\n")
     eden(f"[#{idx}] 回复长度 {len(reply)} chars")
     return reply
+
+
+TOOLCALL_PREFIX = "toolcall:"
+
+
+def parse_human_reply(reply: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """把人工回复里的工具调用行解析出来。
+
+    语法（每行一个，行内大小写不敏感）：
+        TOOLCALL: {"name": "read_file", "arguments": {"path": "README.md"}}
+
+    非 TOOLCALL 行原样拼成正文；解析失败的行也按正文处理，绝不报错。
+    """
+    content_lines: List[str] = []
+    calls: List[Dict[str, Any]] = []
+    for line in reply.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith(TOOLCALL_PREFIX):
+            raw = stripped[len(TOOLCALL_PREFIX):].strip()
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                content_lines.append(line)
+                continue
+            if not isinstance(obj, dict) or not obj.get("name"):
+                content_lines.append(line)
+                continue
+            args = obj.get("arguments", {})
+            if not isinstance(args, str):
+                args = json.dumps(args, ensure_ascii=False)
+            calls.append({
+                "id": "call_" + uuid.uuid4().hex[:20],
+                "type": "function",
+                "function": {"name": str(obj["name"]), "arguments": args},
+            })
+        else:
+            content_lines.append(line)
+    content = "\n".join(content_lines).strip("\n")
+    return content, calls
+
+
+def announce_tool_calls(idx: int, calls: List[Dict[str, Any]]) -> None:
+    if not calls:
+        return
+    names = ", ".join(c["function"]["name"] for c in calls)
+    eden(f"[#{idx}] 解析到 {len(calls)} 个 tool_call -> {names}")
 
 
 def write_log(record: Dict[str, Any]) -> None:
@@ -491,6 +538,13 @@ def chat_completions() -> Response:
 def blocking_chat(idx: int, body: Dict[str, Any], model: str, completion_id: str,
                   created: int, started: float, client_ip: str) -> Response:
     reply = _locked_reply(idx, stream=False)
+    content, calls = parse_human_reply(reply)
+    announce_tool_calls(idx, calls)
+    message: Dict[str, Any] = {"role": "assistant", "content": content}
+    finish_reason = "stop"
+    if calls:
+        message = {"role": "assistant", "content": content or None, "tool_calls": calls}
+        finish_reason = "tool_calls"
     prompt_tokens = estimate_prompt_tokens(body.get("messages"))
     completion_tokens = max(1, len(reply) // 4)
     payload = {
@@ -500,9 +554,9 @@ def blocking_chat(idx: int, body: Dict[str, Any], model: str, completion_id: str
         "model": model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": reply},
+            "message": message,
             "logprobs": None,
-            "finish_reason": "stop",
+            "finish_reason": finish_reason,
         }],
         "usage": {
             "prompt_tokens": prompt_tokens,
@@ -583,12 +637,24 @@ def stream_chat(idx: int, body: Dict[str, Any], model: str, completion_id: str,
                 return
 
             reply = holder["reply"] or ""
+            content, calls = parse_human_reply(reply)
+            announce_tool_calls(idx, calls)
             # 按固定长度切片，模拟逐 token 输出
             step = max(1, STREAM_CHUNK_SIZE)
-            for i in range(0, len(reply), step):
-                yield chunk({"content": reply[i:i + step]})
+            for i in range(0, len(content), step):
+                yield chunk({"content": content[i:i + step]})
                 time.sleep(0.01)
-            yield chunk({}, finish="stop")
+            if calls:
+                for i, call in enumerate(calls):
+                    yield chunk({"tool_calls": [{
+                        "index": i,
+                        "id": call["id"],
+                        "type": "function",
+                        "function": call["function"],
+                    }]})
+                yield chunk({}, finish="tool_calls")
+            else:
+                yield chunk({}, finish="stop")
             if include_usage:
                 usage_obj = {
                     "id": completion_id,
@@ -617,6 +683,7 @@ def stream_chat(idx: int, body: Dict[str, Any], model: str, completion_id: str,
 def _finish_request(idx: int, body: Dict[str, Any], model: str, completion_id: str,
                     endpoint: str, reply: str, started: float, client_ip: str,
                     stream: bool, log_reply: bool = True) -> None:
+    _content, tool_calls = parse_human_reply(reply)
     record = {
         "ts": datetime.now().isoformat(timespec="seconds"),
         "id": idx,
@@ -629,6 +696,11 @@ def _finish_request(idx: int, body: Dict[str, Any], model: str, completion_id: s
         "params": {k: v for k, v in body.items() if k not in ("messages", "model", "stream")},
         "duration_ms": int((time.time() - started) * 1000),
     }
+    if tool_calls:
+        record["tool_calls"] = [
+            {"name": c["function"]["name"], "arguments": c["function"]["arguments"]}
+            for c in tool_calls
+        ]
     if log_reply:
         record["reply"] = reply
     write_log(record)

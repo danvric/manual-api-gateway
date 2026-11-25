@@ -268,3 +268,71 @@ def test_read_human_reply_without_marker_keeps_all(monkeypatch):
 def test_flatten_content(content, expect_notes):
     text, notes = server.flatten_content(content)
     assert len(notes) == expect_notes
+
+
+# ---------------------------------------------------------------------------
+# 人工构造 tool_calls
+# ---------------------------------------------------------------------------
+
+
+def test_parse_human_reply_plain_text():
+    content, calls = server.parse_human_reply("普通回复\n第二行")
+    assert content == "普通回复\n第二行"
+    assert calls == []
+
+
+def test_parse_human_reply_with_toolcall():
+    reply = '先看一下文件。\nTOOLCALL: {"name":"read_file","arguments":{"path":"README.md"}}'
+    content, calls = server.parse_human_reply(reply)
+    assert content == "先看一下文件。"
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["type"] == "function"
+    assert call["function"]["name"] == "read_file"
+    assert json.loads(call["function"]["arguments"]) == {"path": "README.md"}
+    assert call["id"].startswith("call_")
+
+
+def test_parse_human_reply_two_calls_and_bad_json():
+    reply = ('TOOLCALL: {"name":"a","arguments":{"x":1}}\n'
+             'TOOLCALL: not-json\n'
+             'toolcall: {"name":"b","arguments":"raw-string"}')
+    content, calls = server.parse_human_reply(reply)
+    assert [c["function"]["name"] for c in calls] == ["a", "b"]
+    assert calls[1]["function"]["arguments"] == "raw-string"
+    assert content == "TOOLCALL: not-json"
+
+
+def test_chat_tool_calls_non_stream(client, monkeypatch):
+    monkeypatch.setattr(server, "AUTO_REPLY",
+                        'TOOLCALL: {"name":"read_file","arguments":{"path":"README.md"}}')
+    resp = client.post(CHAT_ENDPOINT, json={
+        "model": "m", "messages": [{"role": "user", "content": "读文件"}],
+        "tools": [{"type": "function", "function": {"name": "read_file"}}],
+    })
+    body = resp.get_json()
+    msg = body["choices"][0]["message"]
+    assert msg["content"] is None
+    assert msg["tool_calls"][0]["function"]["name"] == "read_file"
+    assert body["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_chat_tool_calls_stream(client, monkeypatch):
+    monkeypatch.setattr(server, "AUTO_REPLY",
+                        'TOOLCALL: {"name":"run_shell","arguments":{"cmd":"ls"}}')
+    resp = client.post(CHAT_ENDPOINT, json={
+        "stream": True, "messages": [{"role": "user", "content": "跑命令"}],
+    })
+    events, _ = parse_sse(resp.get_data(as_text=True))
+    objs = [json.loads(e) for e in events[:-1]]
+    tc = [o["choices"][0]["delta"]["tool_calls"] for o in objs
+          if o["choices"] and o["choices"][0]["delta"].get("tool_calls")]
+    assert tc and tc[0][0]["function"]["name"] == "run_shell"
+    assert objs[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_log_records_tool_calls(client, log_file, monkeypatch):
+    monkeypatch.setattr(server, "AUTO_REPLY", 'TOOLCALL: {"name":"f","arguments":{"a":1}}')
+    client.post(CHAT_ENDPOINT, json={"messages": [{"role": "user", "content": "x"}]})
+    lines = [json.loads(x) for x in log_file.read_text(encoding="utf-8").splitlines()]
+    assert lines[-1]["tool_calls"][0]["name"] == "f"
