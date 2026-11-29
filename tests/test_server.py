@@ -2,6 +2,7 @@
 
 import io
 import json
+from typing import Any, Dict, List
 
 import pytest
 
@@ -459,3 +460,131 @@ def test_file_mode_end_to_end_http(file_env):
     t.join(10)
     assert t.is_alive() is False
     assert resp_box["r"].get_json()["choices"][0]["message"]["content"] == "来自文件的回复"
+
+
+# ---------------------------------------------------------------------------
+# 上下文瘦身（确定性规则）
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def clean_pending():
+    server.PENDING.clear()
+    yield
+    server.PENDING.clear()
+
+
+def _hist_messages(n: int) -> List[Dict[str, Any]]:
+    msgs: List[Dict[str, Any]] = [{"role": "system", "content": "系统设定：你是助手。"}]
+    for i in range(n):
+        role = "user" if i % 2 == 0 else "assistant"
+        msgs.append({"role": role, "content": f"第 {i} 轮内容，" + "x" * 40})
+    return msgs
+
+
+def test_compress_keeps_system_and_recent_folds_early(monkeypatch, clean_pending):
+    monkeypatch.setattr(server, "CONTEXT_MAX_CHARS", 200)
+    monkeypatch.setattr(server, "RECENT_TURNS", 2)
+    res = server.compress_messages(_hist_messages(6))
+    assert res["compressed"] is True
+    kept_idx = [e["index"] for e in res["kept"]]
+    assert 0 in kept_idx                      # system 常驻
+    assert 6 in kept_idx and 5 in kept_idx    # 最近两条保留
+    folded_idx = [f["index"] for f in res["folded"]]
+    assert 1 in folded_idx and 2 in folded_idx
+    assert res["folded"][0]["preview"]
+
+
+def test_compress_below_threshold_passthrough(monkeypatch, clean_pending):
+    monkeypatch.setattr(server, "CONTEXT_MAX_CHARS", 100000)
+    msgs = _hist_messages(4)
+    res = server.compress_messages(msgs)
+    assert res["compressed"] is False
+    assert len(res["kept"]) == len(msgs)
+    assert res["folded"] == []
+
+
+def test_compress_truncates_long_tool_result(monkeypatch, clean_pending):
+    monkeypatch.setattr(server, "CONTEXT_MAX_CHARS", 10)
+    monkeypatch.setattr(server, "TOOL_RESULT_CHARS", 60)
+    msgs = [{"role": "tool", "content": "y" * 200, "tool_call_id": "t1"}]
+    res = server.compress_messages(msgs)
+    assert res["compressed"] is True
+    assert "省略" in res["kept"][0]["text"]
+    assert len(res["kept"][0]["text"]) < 200
+
+
+def test_compact_tools_collapse_schema(monkeypatch):
+    monkeypatch.setattr(server, "TOOL_DESC_CHARS", 20)
+    tools = [{"type": "function", "function": {
+        "name": "run_cmd", "description": "执行命令行工具，" + "d" * 50,
+        "parameters": {"type": "object",
+                        "properties": {"cmd": {"type": "string"}, "cwd": {"type": "string"}},
+                        "required": ["cmd"]}}}]
+    out = server.compact_tools(tools)
+    assert out[0]["name"] == "run_cmd"
+    assert out[0]["args"] == ["cmd", "cwd"]
+    assert "省略" in out[0]["description"]
+
+
+def test_render_markdown_two_sections(monkeypatch, clean_pending):
+    monkeypatch.setattr(server, "CONTEXT_MAX_CHARS", 100)
+    body = {"model": "m", "messages": _hist_messages(6)}
+    md = server.render_request_markdown(1, body, False)
+    assert "最近对话" in md
+    assert "早期历史（已折叠" in md
+
+
+# ---------------------------------------------------------------------------
+# 本地人工处理面板
+# ---------------------------------------------------------------------------
+
+
+def test_panel_page_and_empty_pending(client, clean_pending):
+    r = client.get("/manual")
+    assert r.status_code == 200
+    assert "人工处理面板" in r.get_data(as_text=True)
+    assert client.get("/api/manual/pending").get_json() == []
+
+
+def test_panel_reply_channel_end_to_end(file_env, clean_pending):
+    """面板提交作为第二条回复通道，worker 线程拿到面板回复并返回客户端。"""
+    import threading
+    resp_box: Dict[str, Any] = {}
+
+    def call():
+        with server.app.test_client() as c:
+            resp_box["r"] = c.post(CHAT_ENDPOINT, json={
+                "model": "m", "messages": [{"role": "user", "content": "面板通道测试"}],
+            })
+
+    t = threading.Thread(target=call, daemon=True)
+    t.start()
+    assert _wait_for(lambda: server.list_pending(True)
+                     and server.list_pending(True)[0]["status"] == "waiting")
+    entry = server.list_pending(True)[0]
+    idx = entry["idx"]
+
+    with server.app.test_client() as c:
+        rd = c.get(f"/api/manual/request/{idx}")
+        assert rd.status_code == 200
+        assert "面板通道测试" in rd.get_json()["markdown"]
+        pr = c.post("/api/manual/reply", json={"idx": idx, "reply": "来自面板的回复"})
+    assert pr.status_code == 200
+    t.join(10)
+    assert t.is_alive() is False
+    assert resp_box["r"].get_json()["choices"][0]["message"]["content"] == "来自面板的回复"
+    assert server.list_pending(True)[0]["status"] == "replied"
+
+
+def test_panel_reply_conflict_when_already_replied(client, clean_pending):
+    server.register_pending(99, {"messages": []}, "m", False, "-")
+    first = client.post("/api/manual/reply", json={"idx": 99, "reply": "第一次"})
+    assert first.status_code == 200
+    second = client.post("/api/manual/reply", json={"idx": 99, "reply": "第二次"})
+    assert second.status_code == 409
+
+
+def test_panel_reply_missing_idx(client, clean_pending):
+    r = client.post("/api/manual/reply", json={"reply": "x"})
+    assert r.status_code == 400

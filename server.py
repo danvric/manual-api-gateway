@@ -70,6 +70,17 @@ AUTO_REPLY: Optional[str] = os.getenv("MAG_AUTO_REPLY")
 # 终端展示时单条 message 最多打印多少字符（0 表示不截断）
 DISPLAY_LIMIT: int = int(os.getenv("MAG_DISPLAY_LIMIT", "0"))
 
+# --- 上下文瘦身（只影响写给网页 AI 的 request.md，日志仍保留原始请求）---
+# 阈值：整条渲染文本超过该字符数才启用规则裁剪；0 = 禁用瘦身
+CONTEXT_MAX_CHARS: int = int(os.getenv("MAG_CONTEXT_MAX_CHARS", "8000"))
+# 最近 N 条非 system 消息保留原文，更早的折叠成摘要
+RECENT_TURNS: int = int(os.getenv("MAG_RECENT_TURNS", "4"))
+# 单条普通消息截断长度；tool 结果单独更短
+MSG_CHARS: int = int(os.getenv("MAG_MSG_CHARS", "1200"))
+TOOL_RESULT_CHARS: int = int(os.getenv("MAG_TOOL_RESULT_CHARS", "400"))
+TOOL_DESC_CHARS: int = int(os.getenv("MAG_TOOL_DESC_CHARS", "120"))
+FOLD_PREVIEW_CHARS: int = int(os.getenv("MAG_FOLD_PREVIEW_CHARS", "80"))
+
 SERVER_START = time.time()
 REQ_SEQ = 0
 SEQ_LOCK = threading.Lock()
@@ -180,6 +191,113 @@ def flatten_content(content: Any) -> Tuple[str, List[str]]:
 
 def describe_role(role: str) -> str:
     return (role or "unknown")[:10].ljust(10)
+
+
+# ---------------------------------------------------------------------------
+# 上下文瘦身：确定性规则（不调用模型；只影响 request.md，日志存原始请求）
+# ---------------------------------------------------------------------------
+
+
+def _truncate_text(text: str, limit: int) -> Tuple[str, bool]:
+    """超长文本留头留尾；返回 (文本, 是否截断)。limit<=0 不裁。"""
+    if limit <= 0 or len(text) <= limit:
+        return text, False
+    head = int(limit * 0.7)
+    tail = limit - head
+    omitted = len(text) - limit
+    return text[:head] + f"\n…[省略 {omitted} 字符]…\n" + text[-tail:], True
+
+
+def _message_tool_names(msg: Dict[str, Any]) -> List[str]:
+    names: List[str] = []
+    for tc in msg.get("tool_calls") or []:
+        try:
+            names.append(tc["function"]["name"])
+        except Exception:
+            names.append("?")
+    return names
+
+
+def compress_messages(messages: Any) -> Dict[str, Any]:
+    """规则裁剪：system/developer 常驻、最近 N 条历史保留原文、早期折叠成摘要。
+
+    折叠与否完全由角色和位置决定，不用模型再加工。
+    返回 kept / folded / trimmed / total_chars / kept_chars / compressed。
+    """
+    if not isinstance(messages, list):
+        return {"kept": [], "folded": [], "trimmed": False, "compressed": False,
+                "total_chars": 0, "kept_chars": 0}
+
+    raw: List[Dict[str, Any]] = []
+    total_chars = 0
+    for i, msg in enumerate(messages):
+        if isinstance(msg, dict):
+            text, notes = flatten_content(msg.get("content"))
+            total_chars += len(text)
+            raw.append({"index": i, "msg": msg, "role": str(msg.get("role", "?")),
+                        "text": text, "notes": notes})
+        else:
+            raw.append({"index": i, "msg": msg, "role": "unknown",
+                        "text": str(msg), "notes": []})
+
+    # 未超阈值：原样返回，不做任何截断
+    if CONTEXT_MAX_CHARS <= 0 or total_chars <= CONTEXT_MAX_CHARS:
+        kept = [{"index": r["index"], "role": r["role"], "text": r["text"],
+                 "notes": r["notes"], "tool_names": _message_tool_names(r["msg"])
+                 if isinstance(r["msg"], dict) else []} for r in raw]
+        return {"kept": kept, "folded": [], "trimmed": False, "compressed": False,
+                "total_chars": total_chars, "kept_chars": total_chars}
+
+    history_idx = [r["index"] for r in raw if r["role"] not in ("system", "developer")]
+    keep_history = set(history_idx[-RECENT_TURNS:])
+    kept: List[Dict[str, Any]] = []
+    folded: List[Dict[str, Any]] = []
+    trimmed = False
+
+    for r in raw:
+        limit = TOOL_RESULT_CHARS if r["role"] == "tool" else MSG_CHARS
+        text, cut = _truncate_text(r["text"], limit)
+        trimmed = trimmed or cut
+        tool_names = _message_tool_names(r["msg"]) if isinstance(r["msg"], dict) else []
+        entry = {"index": r["index"], "role": r["role"], "text": text,
+                 "notes": r["notes"], "tool_names": tool_names}
+        if r["role"] in ("system", "developer") or r["index"] in keep_history:
+            kept.append(entry)
+        else:
+            preview = r["text"][:FOLD_PREVIEW_CHARS]
+            if len(r["text"]) > FOLD_PREVIEW_CHARS:
+                preview += "…"
+            folded.append({"index": r["index"], "role": r["role"], "preview": preview,
+                           "tool_names": tool_names, "chars": len(r["text"])})
+
+    kept_chars = sum(len(e["text"]) for e in kept)
+    return {"kept": kept, "folded": folded, "trimmed": trimmed, "compressed": True,
+            "total_chars": total_chars, "kept_chars": kept_chars}
+
+
+def compact_tools(tools: Any) -> List[Dict[str, Any]]:
+    """工具定义精简：只留名字、一句话描述和参数名，折叠完整 JSON Schema。"""
+    out: List[Dict[str, Any]] = []
+    if not isinstance(tools, list):
+        return out
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") or {}
+        name = str(fn.get("name", "?"))
+        desc = str(fn.get("description", "") or "")
+        desc, _ = _truncate_text(desc, TOOL_DESC_CHARS)
+        params = fn.get("parameters") or {}
+        arg_names: List[str] = []
+        if isinstance(params, dict):
+            props = params.get("properties") or {}
+            if isinstance(props, dict):
+                arg_names = list(props.keys())
+            req = params.get("required") or []
+            if isinstance(req, list):
+                arg_names = list(dict.fromkeys(arg_names + [str(x) for x in req]))
+        out.append({"name": name, "description": desc, "args": arg_names})
+    return out
 
 
 def print_request(idx: int, path: str, body: Dict[str, Any], client_ip: str, queue_len: int) -> None:
@@ -337,14 +455,47 @@ def read_text_smart(path: str) -> str:
     return raw.decode("utf-8", "replace")
 
 
+def _render_entry(entry: Dict[str, Any]) -> List[str]:
+    """渲染一条保留下来的消息为 Markdown 行。"""
+    lines: List[str] = []
+    role = entry["role"]
+    text = entry["text"]
+    lines.append(f"### [{entry['index']}] {role}（{len(text)} chars）")
+    lines.append("")
+    lines.append(text if text else "_（无文本内容）_")
+    lines.append("")
+    for note in entry.get("notes") or []:
+        lines.append(f"> {note}")
+    if entry.get("tool_names"):
+        lines.append(f"> 上一轮工具调用：{', '.join(entry['tool_names'])}")
+    if entry.get("tool_call_id"):
+        lines.append(f"> tool_call_id: {entry['tool_call_id']}")
+    lines.append("")
+    return lines
+
+
 def render_request_markdown(idx: int, body: Dict[str, Any], stream: bool) -> str:
-    """把请求渲染成一份可以直接丢给网页 AI 的 Markdown。"""
+    """把请求渲染成可直接丢给网页 AI 的两段式 Markdown。
+
+    「本轮重点」在前：可用工具 + 最近对话；早期历史折叠成摘要放文末。
+    原始完整请求始终保留在日志里，不受裁剪影响。
+    """
     lines: List[str] = []
     lines.append(f"# 会话请求 #{_seq_tag(idx)}")
+    lines.append("")
+    lines.append("> 先看下面的「可用工具」和「最近对话」；更早的历史已折叠在文末，需要追溯时再看。")
     lines.append("")
     lines.append(f"- 时间：{now_str()}")
     lines.append(f"- 模型：{body.get('model', MODEL_NAME)}")
     lines.append(f"- 流式：{stream}")
+
+    compressed = compress_messages(body.get("messages"))
+    if compressed["compressed"]:
+        lines.append(f"- 上下文：原始 {compressed['total_chars']} chars → 渲染 {compressed['kept_chars']} chars"
+                     f"（早期 {len(compressed['folded'])} 条已折叠，超长片段已截断）")
+    else:
+        lines.append(f"- 上下文：{compressed['total_chars']} chars（未超阈值，原样保留）")
+
     params = {k: v for k, v in body.items() if k not in ("messages", "model", "stream", "tools")}
     if params:
         try:
@@ -353,55 +504,37 @@ def render_request_markdown(idx: int, body: Dict[str, Any], stream: bool) -> str
             pass
     lines.append("")
 
-    messages = body.get("messages") or []
-    lines.append(f"## 上下文（{len(messages)} 条）")
-    lines.append("")
-    total_chars = 0
-    for i, msg in enumerate(messages):
-        if not isinstance(msg, dict):
-            lines.append(f"### [{i}] 非标准消息")
-            lines.append("```")
-            lines.append(str(msg)[:500])
-            lines.append("```")
-            continue
-        role = str(msg.get("role", "?"))
-        text, notes = flatten_content(msg.get("content"))
-        total_chars += len(text)
-        lines.append(f"### [{i}] {role}（{len(text)} chars）")
-        lines.append("")
-        lines.append(text if text else "_（无文本内容）_")
-        lines.append("")
-        for note in notes:
-            lines.append(f"> {note}")
-        if msg.get("tool_calls"):
-            names = []
-            for tc in msg.get("tool_calls") or []:
-                try:
-                    names.append(tc["function"]["name"])
-                except Exception:
-                    names.append("?")
-            lines.append(f"> 上一轮工具调用：{', '.join(names)}")
-        if msg.get("tool_call_id"):
-            lines.append(f"> tool_call_id: {msg.get('tool_call_id')}")
-        lines.append("")
-
-    tools = body.get("tools")
+    tools = compact_tools(body.get("tools"))
     if tools:
         lines.append("## 可用工具")
         lines.append("")
         for t in tools:
-            try:
-                fn = t["function"]
-                lines.append(f"- `{fn.get('name')}`：{fn.get('description', '')}")
-            except Exception:
-                lines.append(f"- `{str(t)[:80]}`")
+            args = f"（参数：{', '.join(t['args'])}）" if t["args"] else ""
+            desc = f"：{t['description']}" if t["description"] else ""
+            lines.append(f"- `{t['name']}`{args}{desc}")
         lines.append("")
-        lines.append('如果你判断需要调用工具，请在回复里单独写一行：`TOOLCALL: {"name":"工具名","arguments":{...}}`；可写多行。')
+        lines.append('如果判断需要调用工具，在回复里单独写一行：`TOOLCALL: {"name":"工具名","arguments":{...}}`；可写多行。')
+        lines.append("")
+
+    lines.append("## 最近对话")
+    lines.append("")
+    for entry in compressed["kept"]:
+        lines.extend(_render_entry(entry))
+
+    if compressed["folded"]:
+        lines.append(f"## 早期历史（已折叠，共 {len(compressed['folded'])} 条）")
+        lines.append("")
+        lines.append("> 以下仅为摘要；完整原文见网关日志 `logs/requests.jsonl`。")
+        lines.append("")
+        for f in compressed["folded"]:
+            tag = f"工具 {', '.join(f['tool_names'])}" if f["tool_names"] else f["role"]
+            lines.append(f"- [{f['index']}] {tag}（{f['chars']} chars）：{f['preview']}")
         lines.append("")
 
     lines.append("## 任务")
     lines.append("")
-    lines.append("请以 **assistant** 的身份，针对最后一条 user 消息给出回复。直接输出回答正文即可。")
+    lines.append("请以 **assistant** 的身份，针对最后一条 user 消息给出回复。")
+    lines.append("只输出回答正文：不要开场白、结束语、客套话，不要用代码块包裹整篇回答。")
     lines.append("")
     return "\n".join(lines)
 
@@ -417,10 +550,11 @@ def write_request_file(idx: int, body: Dict[str, Any], stream: bool) -> str:
     return path
 
 
-def wait_for_file_reply(idx: int, stream: bool) -> str:
-    """轮询 replies/NNNN-reply.md，文件一保存就把内容当作回复。"""
+def wait_for_file_reply(idx: int, stream: bool, entry: Optional[Dict[str, Any]] = None) -> str:
+    """等待回复：文件保存与面板提交两条通道并行，谁先到用谁。"""
     ensure_exchange_layout()
     path = reply_file_path(idx)
+    box = entry["box"] if entry else {"reply": None, "event": threading.Event()}
     try:
         if not os.path.exists(path):
             with open(path, "w", encoding="utf-8") as f:
@@ -431,9 +565,16 @@ def wait_for_file_reply(idx: int, stream: bool) -> str:
     eden(f"[#{idx}] 回复文件：{path}")
     eden(f"[#{idx}] 把网页 AI 的回答粘进去并保存；只写一行 {REPLY_END_MARKER} 表示空回复")
 
-    started = time.time()
-    last_notice = started
+    last_notice = time.time()
     while True:
+        # 通道 1：Web 面板提交
+        if box["reply"] is not None:
+            body = box["reply"]
+            complete_pending(idx, body)
+            eden(f"[#{idx}] 收到面板回复（{len(body)} chars）")
+            return body
+
+        # 通道 2：回复文件保存
         try:
             if os.path.exists(path):
                 body = _strip_html_comments(read_text_smart(path)).strip()
@@ -446,6 +587,7 @@ def wait_for_file_reply(idx: int, stream: bool) -> str:
                         os.replace(path, archive)
                     except Exception:  # pragma: no cover
                         pass
+                    complete_pending(idx, body)
                     eden(f"[#{idx}] 收到文件回复（{len(body)} chars），已存档到 processed/")
                     return body
         except Exception as exc:  # pragma: no cover
@@ -454,16 +596,17 @@ def wait_for_file_reply(idx: int, stream: bool) -> str:
         if time.time() - last_notice > 60:
             eden(f"[#{idx}] 仍在等待 {os.path.basename(path)} …")
             last_notice = time.time()
-        time.sleep(0.4)
+        box["event"].wait(timeout=0.4)
 
 
 def read_human_reply(idx: int, stream: bool = False) -> str:
-    """统一的取回复入口：自动回复 / 文件模式 / 终端模式。"""
+    """统一的取回复入口：自动回复 / 文件模式（双通道）/ 终端模式。"""
     if AUTO_REPLY is not None:
         eden(f"[auto-reply] MAG_AUTO_REPLY 已设置，直接返回 {len(AUTO_REPLY)} chars")
         return AUTO_REPLY
+    entry = PENDING.get(idx)
     if REPLY_MODE == "file":
-        return wait_for_file_reply(idx, stream)
+        return wait_for_file_reply(idx, stream, entry)
     return read_stdin_reply(idx, stream)
 
 
@@ -539,6 +682,92 @@ def leave_input_section() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 待处理注册表：给本地 Web 面板提供队列视图与第二条回复通道
+# ---------------------------------------------------------------------------
+
+PENDING: Dict[int, Dict[str, Any]] = {}
+PENDING_LOCK = threading.Lock()
+
+
+def register_pending(idx: int, body: Dict[str, Any], model: str, stream: bool,
+                    client_ip: str) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {
+        "idx": idx,
+        "body": body,
+        "model": model,
+        "stream": stream,
+        "client_ip": client_ip,
+        "status": "waiting",
+        "created_at": time.time(),
+        "reply": None,
+        "reply_at": None,
+        "box": {"reply": None, "event": threading.Event()},
+    }
+    with PENDING_LOCK:
+        PENDING[idx] = entry
+    return entry
+
+
+def complete_pending(idx: int, reply: str) -> None:
+    with PENDING_LOCK:
+        entry = PENDING.get(idx)
+        if entry:
+            entry["status"] = "replied"
+            entry["reply"] = reply
+            entry["reply_at"] = time.time()
+
+
+def submit_panel_reply(idx: int, reply: str) -> bool:
+    """面板提交回复：写入共享 box、置为已回复并唤醒等待线程。"""
+    with PENDING_LOCK:
+        entry = PENDING.get(idx)
+        if not entry or entry["status"] != "waiting":
+            return False
+        entry["box"]["reply"] = reply
+        entry["status"] = "replied"
+        entry["reply"] = reply
+        entry["reply_at"] = time.time()
+        entry["box"]["event"].set()
+    return True
+
+
+def _last_user_text(body: Dict[str, Any]) -> str:
+    messages = body.get("messages") or []
+    for m in reversed(messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            text, _ = flatten_content(m.get("content"))
+            return text
+    return ""
+
+
+def list_pending(include_done: bool = False) -> List[Dict[str, Any]]:
+    with PENDING_LOCK:
+        entries = list(PENDING.values())
+    out: List[Dict[str, Any]] = []
+    for e in entries:
+        if not include_done and e["status"] != "waiting":
+            continue
+        tools = []
+        for t in (e["body"].get("tools") or []):
+            if isinstance(t, dict) and isinstance(t.get("function"), dict):
+                tools.append(t["function"].get("name", "?"))
+        out.append({
+            "idx": e["idx"],
+            "model": e["model"],
+            "stream": e["stream"],
+            "status": e["status"],
+            "created_at": e["created_at"],
+            "reply_at": e["reply_at"],
+            "reply_preview": (e["reply"] or "")[:200],
+            "last_user": _last_user_text(e["body"])[:300],
+            "message_count": len(e["body"].get("messages") or []),
+            "tools": tools,
+        })
+    out.sort(key=lambda x: x["created_at"])
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Embedding：基于 SHA-256 的确定性伪向量
 # ---------------------------------------------------------------------------
 
@@ -601,6 +830,7 @@ def index() -> Response:
             "GET /v1/models",
             "GET /v1/models/<id>",
             "GET /health",
+            "GET /manual",
         ],
     })
 
@@ -611,6 +841,209 @@ def health() -> Response:
         waiting = WAITING
     return jsonify({"status": "ok", "waiting_for_input": waiting,
                     "uptime_sec": round(time.time() - SERVER_START, 1)})
+
+
+# ---------------------------------------------------------------------------
+# 本地人工处理面板：/manual（纯静态单文件，无外部依赖）
+# ---------------------------------------------------------------------------
+
+PANEL_HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manual API Gateway · 人工处理面板</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --line:#e3e6eb; --text:#1f2329; --muted:#86909c;
+          --accent:#2f6bff; --wait:#ff8800; --done:#00a870; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+         background:var(--bg); color:var(--text); }
+  header { padding:14px 20px; background:var(--card); border-bottom:1px solid var(--line); }
+  header h1 { margin:0; font-size:16px; }
+  header .sub { color:var(--muted); font-size:12px; margin-top:2px; }
+  .wrap { display:flex; gap:16px; padding:16px; max-width:1200px; margin:0 auto; }
+  aside { width:340px; flex:none; }
+  main { flex:1; min-width:0; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; }
+  .qitem { padding:12px; border-bottom:1px solid var(--line); cursor:pointer; }
+  .qitem:last-child { border-bottom:none; }
+  .qitem.active { background:#eef3ff; }
+  .qitem .top { display:flex; justify-content:space-between; font-size:13px; font-weight:600; }
+  .badge { font-size:11px; padding:1px 8px; border-radius:10px; }
+  .badge.waiting { background:#fff3e6; color:var(--wait); }
+  .badge.replied { background:#e6f7f0; color:var(--done); }
+  .qitem .prev { color:var(--muted); font-size:12px; margin-top:6px;
+                 white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .qitem .meta { color:var(--muted); font-size:11px; margin-top:4px; }
+  .empty { padding:24px; text-align:center; color:var(--muted); font-size:13px; }
+  .panel { padding:16px; }
+  .row { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; }
+  h2 { font-size:14px; margin:0; }
+  pre.request { background:#fafbfc; border:1px solid var(--line); border-radius:8px;
+                padding:12px; font-size:12px; line-height:1.6; white-space:pre-wrap;
+                word-break:break-word; max-height:320px; overflow:auto; margin:0 0 12px; }
+  textarea { width:100%; min-height:140px; border:1px solid var(--line); border-radius:8px;
+             padding:10px; font-size:13px; font-family:inherit; resize:vertical; }
+  .btns { margin-top:10px; display:flex; gap:10px; }
+  button { border:none; border-radius:8px; padding:9px 16px; font-size:13px; cursor:pointer; }
+  .primary { background:var(--accent); color:#fff; }
+  .ghost { background:#f0f1f5; color:var(--text); }
+  .hint { color:var(--muted); font-size:11px; margin-top:8px; }
+  .reply-preview { background:#f7f8fa; border:1px dashed var(--line); border-radius:8px;
+                    padding:10px; font-size:12px; margin-top:10px; white-space:pre-wrap; }
+  .muted { color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Manual API Gateway · 人工处理面板</h1>
+  <div class="sub">把请求丢给网页 AI 后，把回答贴到这里提交；与回复文件并行，谁先到用谁。</div>
+</header>
+<div class="wrap">
+  <aside class="card">
+    <div class="panel" style="padding-bottom:8px;"><h2>等待队列</h2></div>
+    <div id="queue"><div class="empty">加载中…</div></div>
+  </aside>
+  <main>
+    <div class="card panel" id="detail">
+      <div class="empty">从左侧选择一条请求</div>
+    </div>
+  </main>
+</div>
+<script>
+let selected = null;
+
+async function load() {
+  try {
+    const r = await fetch('/api/manual/pending?done=1');
+    const items = await r.json();
+    const box = document.getElementById('queue');
+    if (!items.length) { box.innerHTML = '<div class="empty">暂无请求</div>'; return; }
+    box.innerHTML = '';
+    for (const it of items) {
+      const el = document.createElement('div');
+      el.className = 'qitem' + (selected === it.idx ? ' active' : '');
+      const t = new Date(it.created_at * 1000).toLocaleString();
+      el.innerHTML = `<div class="top"><span>#${String(it.idx).padStart(4,'0')}</span>
+        <span class="badge ${it.status}">${it.status === 'waiting' ? '等待' : '已回复'}</span></div>
+        <div class="prev"></div>
+        <div class="meta">${it.message_count} 条消息 · ${it.tools.length} 工具 · ${t}</div>`;
+      el.querySelector('.prev').textContent = it.last_user || '（无文本）';
+      el.onclick = () => openDetail(it.idx);
+      box.appendChild(el);
+    }
+  } catch (e) {
+    document.getElementById('queue').innerHTML = '<div class="empty">队列加载失败</div>';
+  }
+}
+
+async function openDetail(idx) {
+  selected = idx;
+  load();
+  const r = await fetch('/api/manual/request/' + idx);
+  if (!r.ok) { document.getElementById('detail').innerHTML = '<div class="empty">请求不存在</div>'; return; }
+  const d = await r.json();
+  const el = document.getElementById('detail');
+  el.innerHTML = `
+    <div class="row">
+      <h2>请求 #${String(d.idx).padStart(4,'0')} <span class="muted">· ${d.model}${d.stream ? ' · 流式' : ''}</span></h2>
+      <button class="ghost" id="copyBtn">复制请求全文</button>
+    </div>
+    <pre class="request" id="reqText"></pre>
+    <h2>回复（粘贴网页 AI 的回答）</h2>
+    <textarea id="replyBox" placeholder="直接粘贴正文；需要工具调用时单独一行写 TOOLCALL: {\"name\":\"...\",\"arguments\":{...}}"></textarea>
+    <div class="btns">
+      <button class="primary" id="submitBtn">提交回复</button>
+      <span class="hint">只写一行 . 表示空回复；提交后该条即从等待队列移除。</span>
+    </div>
+    <div id="replyPreview"></div>`;
+  document.getElementById('reqText').textContent = d.markdown;
+  document.getElementById('copyBtn').onclick = () => {
+    navigator.clipboard.writeText(d.markdown).then(() => {
+      document.getElementById('copyBtn').textContent = '已复制';
+      setTimeout(() => { document.getElementById('copyBtn').textContent = '复制请求全文'; }, 1500);
+    });
+  };
+  document.getElementById('submitBtn').onclick = submitReply;
+  if (d.reply) {
+    document.getElementById('replyBox').value = d.reply;
+    document.getElementById('replyPreview').innerHTML =
+      '<div class="reply-preview"><b>已存档回复：</b><br></div>';
+    document.querySelector('.reply-preview').append(d.reply);
+  }
+}
+
+async function submitReply() {
+  const reply = document.getElementById('replyBox').value;
+  const btn = document.getElementById('submitBtn');
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/manual/reply', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({idx: selected, reply})
+    });
+    const d = await r.json();
+    if (!r.ok) { alert(d.error || '提交失败'); }
+    else { await load(); openDetail(selected); }
+  } catch (e) { alert('提交失败: ' + e); }
+  finally { btn.disabled = false; }
+}
+
+load();
+setInterval(load, 3000);
+</script>
+</body>
+</html>"""
+
+
+@app.get("/manual")
+def panel_page() -> Response:
+    return Response(PANEL_HTML, mimetype="text/html; charset=utf-8")
+
+
+@app.get("/api/manual/pending")
+def api_pending() -> Response:
+    include_done = request.args.get("done") in ("1", "true", "yes")
+    return jsonify(list_pending(include_done))
+
+
+@app.get("/api/manual/request/<int:idx>")
+def api_request_detail(idx: int) -> Response:
+    with PENDING_LOCK:
+        entry = PENDING.get(idx)
+        if not entry:
+            return oai_error("request not found", 404, "invalid_request_error", "not_found")
+        body = entry["body"]
+        model = entry["model"]
+        stream = entry["stream"]
+        reply = entry["reply"]
+    markdown = render_request_markdown(idx, body, stream)
+    return jsonify({"idx": idx, "model": model, "stream": stream,
+                    "markdown": markdown, "reply": reply,
+                    "last_user": _last_user_text(body)})
+
+
+@app.post("/api/manual/reply")
+def api_submit_reply() -> Response:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or "idx" not in data:
+        return oai_error("'idx' is required", 400, "invalid_request_error")
+    try:
+        idx = int(data["idx"])
+    except (TypeError, ValueError):
+        return oai_error("'idx' must be an integer", 400, "invalid_request_error")
+    reply = data.get("reply")
+    if not isinstance(reply, str):
+        return oai_error("'reply' must be a string", 400, "invalid_request_error")
+    if not submit_panel_reply(idx, reply):
+        with PENDING_LOCK:
+            entry = PENDING.get(idx)
+        status = "not_found" if not entry else "already_replied"
+        return oai_error("request not found or already replied", 409,
+                         "invalid_request_error", status)
+    return jsonify({"ok": True, "idx": idx})
 
 
 def model_ids() -> List[str]:
@@ -725,6 +1158,7 @@ def chat_completions() -> Response:
     client_ip = request.remote_addr or "-"
 
     print_request(idx, "/v1/chat/completions", body, client_ip, queue_len)
+    register_pending(idx, body, model, stream, client_ip)
     if REPLY_MODE == "file":
         req_path = write_request_file(idx, body, stream)
         eden(f"[#{idx}] 请求文件：{req_path}")

@@ -114,6 +114,36 @@ GBK are both detected; `TOOLCALL:` lines become real `tool_calls`.
 
 Switch back to terminal input with `MAG_REPLY_MODE=terminal`.
 
+## Web panel (optional, replaces the folder round-trip)
+
+A local browser panel is served at `http://127.0.0.1:8000/manual`:
+
+- Left: waiting queue (id, time, message/tool counts, last user preview), auto-refreshed every 3 s.
+- Open an item to see the full request Markdown with a copy button; paste the web AI's answer
+  into the box and hit submit.
+- **Two parallel channels**: panel submit and reply-file polling race; whichever arrives first wins.
+  The file workflow still works unchanged.
+- The panel is localhost-only with no auth; do not expose `MAG_HOST` to the public network.
+
+## Context trimming (shrink requests for small web AIs)
+
+Agent frameworks resend the full history every turn; small web AIs may not fit it. The gateway
+shrinks `request.md` with **deterministic rules** — no model re-summarization, so what is kept or
+folded is fully transparent:
+
+- **system / developer** messages: kept in full.
+- **Last N history messages** (`MAG_RECENT_TURNS`, default 4): kept verbatim.
+- **Older history**: folded into a summary block (role + first sentence); the original stays in
+  `logs/requests.jsonl`.
+- **Oversized messages**: plain messages and tool results are truncated head-and-tail with an
+  omitted-character note.
+- **Tool definitions**: only name, one-line description and argument names; the full JSON Schema
+  is collapsed.
+- **Threshold guard**: if the request stays under `MAG_CONTEXT_MAX_CHARS`, it is emitted verbatim.
+
+Trimming affects only the `request.md` for the web AI; audit logs and terminal output keep the raw
+full request. All thresholds are tunable in `.env`.
+
 ## End-to-end: five steps
 
 1. **Run the server** (terminal A). It is now only for reading requests and typing replies.
@@ -185,6 +215,10 @@ TOOLCALL: {"name":"read_file","arguments":{"path":"README.md"}}
 | GET | `/v1/models` | `{object: "list", data: [...]}` |
 | GET | `/v1/models/<id>` | single model, 404 + OpenAI error otherwise |
 | GET | `/health` | `{status, waiting_for_input, uptime_sec}` |
+| GET | `/manual` | local manual-handling panel |
+| GET | `/api/manual/pending` | panel queue JSON (`?done=1` includes replied) |
+| GET | `/api/manual/request/<idx>` | full Markdown preview of one request |
+| POST | `/api/manual/reply` | submit a reply: `{idx, reply}` |
 
 ## Configuration
 
@@ -202,6 +236,12 @@ TOOLCALL: {"name":"read_file","arguments":{"path":"README.md"}}
 | `MAG_HEARTBEAT` | `15` | SSE keepalive interval (seconds) |
 | `MAG_STREAM_CHUNK` | `24` | characters per SSE data chunk |
 | `MAG_DISPLAY_LIMIT` | `0` | truncate printed messages (0 = off) |
+| `MAG_CONTEXT_MAX_CHARS` | `8000` | trim kicks in above this size; 0 = off |
+| `MAG_RECENT_TURNS` | `4` | last N non-system messages kept verbatim |
+| `MAG_MSG_CHARS` | `1200` | plain message truncation length |
+| `MAG_TOOL_RESULT_CHARS` | `400` | tool-result truncation length |
+| `MAG_TOOL_DESC_CHARS` | `120` | tool description truncation length |
+| `MAG_FOLD_PREVIEW_CHARS` | `80` | first-sentence length in folded summaries |
 | `MAG_ACCESS_LOG` | `0` | set `1` to enable Werkzeug access logs |
 | `MAG_AUTO_REPLY` | unset | skip human input (CI / automated tests) |
 
@@ -269,7 +309,7 @@ manual-api-gateway/
 ├── examples/                      # openai / langchain / node verifiers
 ├── requirements.txt / requirements-dev.txt
 ├── .env.example
-├── tests/                         # 29 offline pytest cases
+├── tests/                         # 45 offline pytest cases
 ├── README.md / README.en.md
 ├── TROUBLESHOOTING.md
 └── logs/                          # created at runtime, gitignored
@@ -285,8 +325,10 @@ python -m pytest -q
 ## Roadmap
 
 - [x] Human-authored `tool_calls`
+- [x] Local web panel: queue, copy request, submit reply (parallel to file channel)
+- [x] Deterministic context trimming: system kept / recent kept / early folded / truncation / tool collapse
 - [ ] Preset replies for heartbeats and repeated system prompts
-- [ ] Web UI to browse history and reply from the browser
+- [ ] Panel enhancements: archived history review, batch replies
 - [ ] Optional upstream forwarding (swap chat internals, keep the contract)
 
 ## Troubleshooting

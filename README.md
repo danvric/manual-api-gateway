@@ -127,6 +127,28 @@ exchange/
 
 想切回终端输入：`.env` 里设 `MAG_REPLY_MODE=terminal`。
 
+## Web 面板（可选，替代找文件往返）
+
+除了文件交换，网关还提供一个本地浏览器面板：启动后访问 `http://127.0.0.1:8000/manual`。
+
+- 左侧是等待队列：编号、时间、消息数、工具数、最后一条 user 的预览；每 3 秒自动刷新。
+- 点开一条：右侧显示完整请求 Markdown，可一键复制全文丢给网页 AI；回答粘进文本框点「提交回复」。
+- **双通道并行**：面板提交和回复文件是两条独立通道，谁先到用谁；文件方案仍然保留，想用哪种用哪种。
+- 面板只监听本机，无鉴权；不要把 `MAG_HOST` 暴露到公网同时开面板。
+
+## 上下文瘦身（写给小网页 AI 的请求自动精简）
+
+Agent 框架每轮会重发全量历史（system + 多轮对话 + 工具结果 + 工具定义），小网页 AI 容易装不下。网关在生成 `request.md` 时按**确定性规则**裁剪，不调用模型再加工，哪些留、哪些折叠完全透明：
+
+- **system / developer 角色**：全文常驻保留。
+- **最近 N 条历史**（`MAG_RECENT_TURNS`，默认 4）：保留原文。
+- **更早的历史**：折叠成摘要区块，每条只留角色 + 首句；完整原文仍在 `logs/requests.jsonl`。
+- **单条超长**：普通消息、tool 结果分别按长度截断，留头留尾并标注省略字符数。
+- **工具定义**：只保留名字、一句话描述和参数名清单，完整 JSON Schema 折叠掉。
+- **阈值保护**：整条请求没超过 `MAG_CONTEXT_MAX_CHARS` 时原样输出，不做任何裁剪。
+
+> 裁剪只影响写给网页 AI 的 `request.md`；审计日志和终端打印始终保留原始全量请求。阈值全部可在 `.env` 调整（见配置表）。
+
 ## 端到端使用：五步
 
 1. **起服务**（终端 A）：`python server.py`。终端 A 从此只看请求和敲回复，不用再干别的。
@@ -217,6 +239,10 @@ TOOLCALL: {"name":"read_file","arguments":{"path":"README.md"}}
 | GET | `/v1/models` | 返回 `{object: "list", data: [...]}` |
 | GET | `/v1/models/<id>` | 单个模型；不存在返回 404 + OpenAI error |
 | GET | `/health` | 存活与排队数：`{status, waiting_for_input, uptime_sec}` |
+| GET | `/manual` | 本地人工处理面板（浏览器打开，见下） |
+| GET | `/api/manual/pending` | 面板队列 JSON（`?done=1` 含已回复） |
+| GET | `/api/manual/request/<idx>` | 单条请求的完整 Markdown 预览 |
+| POST | `/api/manual/reply` | 面板提交回复：`{idx, reply}` |
 
 ## 配置
 
@@ -236,6 +262,12 @@ TOOLCALL: {"name":"read_file","arguments":{"path":"README.md"}}
 | `MAG_HEARTBEAT` | `15` | SSE 心跳间隔（秒） |
 | `MAG_STREAM_CHUNK` | `24` | SSE 每块字符数 |
 | `MAG_DISPLAY_LIMIT` | `0` | 终端单条 message 截断长度，0 为不截断 |
+| `MAG_CONTEXT_MAX_CHARS` | `8000` | 请求超该字符数才启用瘦身；0 禁用 |
+| `MAG_RECENT_TURNS` | `4` | 最近 N 条非 system 历史保留原文 |
+| `MAG_MSG_CHARS` | `1200` | 单条普通消息截断长度 |
+| `MAG_TOOL_RESULT_CHARS` | `400` | tool 角色结果截断长度 |
+| `MAG_TOOL_DESC_CHARS` | `120` | 工具描述截断长度 |
+| `MAG_FOLD_PREVIEW_CHARS` | `80` | 折叠摘要每条首句长度 |
 | `MAG_ACCESS_LOG` | `0` | 设为 `1` 打开 Werkzeug 访问日志 |
 | `MAG_AUTO_REPLY` | 空 | 自动化/CI 用：设置后跳过人工输入 |
 
@@ -334,13 +366,15 @@ pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-29 个用例完全离线：Flask test client + `MAG_AUTO_REPLY` 跳过人工输入；另有用例替换 `sys.stdin` 验证多行/结束标记解析，以及 `TOOLCALL` 的解析与流式输出。
+45 个用例完全离线：Flask test client + `MAG_AUTO_REPLY` 跳过人工输入；另有用例替换 `sys.stdin` 验证多行/结束标记解析，`TOOLCALL` 的解析与流式输出，上下文瘦身规则与面板双通道链路。
 
 ## Roadmap
 
 - [x] 工具调用（`tool_calls`）的人工构造语法
+- [x] 本地 Web 面板：浏览器看队列、复制请求、提交回复（与文件通道并行）
+- [x] 上下文确定性瘦身：system 常驻 / 近期保留 / 早期折叠 / 超长截断 / 工具定义精简
 - [ ] F8 预设回复模板：心跳探测、系统提示类重复请求自动应答
-- [ ] F9 Web 管理界面：浏览器里看历史请求、批量回复
+- [ ] F9 面板增强：历史归档回看、批量回复
 - [ ] 可选转发：把 chat 内部实现换成免费额度聚合，接口契约不变
 
 ## 常见问题

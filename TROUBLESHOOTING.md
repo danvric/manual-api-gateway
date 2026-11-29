@@ -190,6 +190,37 @@ python -c "import flask, flask_cors; print('ok')"
 
 **想改回终端输入**：`.env` 里 `MAG_REPLY_MODE=terminal`。
 
+## 12b. Web 面板（/manual）
+
+**现象 A：浏览器打开 `http://127.0.0.1:8000/manual` 看不到队列。**
+
+- 确认服务已启动、端口和 `MAG_PORT` 一致；`/health` 能通就说明服务在。
+- 队列每 3 秒自动刷新；刚发的请求稍等片刻。
+- 面板提交和回复文件是双通道，谁先到用谁；面板提交后该条立即标记「已回复」。
+
+**现象 B：面板提交返回 409。**
+
+- 这条请求已经回复过（文件通道先到了），重复提交被拒绝；这是正常保护。
+
+**安全提醒**：面板无鉴权，仅适合本机使用；不要把 `MAG_HOST=0.0.0.0` 暴露到公网。
+
+## 12c. 上下文瘦身（request.md 太长 / 被折叠）
+
+**现象 A：小网页 AI 还是装不下，请求里历史很多。**
+
+- 调低 `MAG_CONTEXT_MAX_CHARS`（更早触发裁剪）、`MAG_RECENT_TURNS`（少留原文轮数）、
+  `MAG_MSG_CHARS` / `MAG_TOOL_RESULT_CHARS`（单条截更短）。
+- 折叠只是摘要，完整原文在 `logs/requests.jsonl`，需要追溯时去日志里看。
+
+**现象 B：请求被裁得太狠，关键早期信息丢了。**
+
+- 调大 `MAG_RECENT_TURNS` 多留原文；或调大 `MAG_CONTEXT_MAX_CHARS`，低于阈值时原样输出；
+  设 `MAG_CONTEXT_MAX_CHARS=0` 可完全关闭瘦身。
+
+**现象 C：日志里的历史怎么没被裁？**
+
+- 裁剪只写给网页 AI 的 `request.md`；审计日志始终保留原始全量请求，这是刻意设计。
+
 ## 13. 工具调用 / Agent 循环
 
 **现象 A：Agent 一直"只说话不干活"，日志里 `tool_calls` 永远是空。**
