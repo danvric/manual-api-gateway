@@ -11,7 +11,7 @@ Your client thinks it is calling a remote LLM API. In reality the request is pri
 to your terminal, you type the answer, and the gateway returns it in the exact
 OpenAI response format the client expects.
 
-[中文](README.md) · [Troubleshooting](TROUBLESHOOTING.md) · [Verification](#verification) · [How it works](#how-it-works)
+[中文](README.zh-CN.md) · [Troubleshooting](TROUBLESHOOTING.md) · [Verification](#verification) · [How it works](#how-it-works)
 
 ---
 
